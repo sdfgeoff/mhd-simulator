@@ -22,7 +22,7 @@ fn valid(q:vec3<i32>,d:vec3<u32>)->bool {return all(q>=vec3<i32>(0))&&all(q<vec3
 fn mean_free_pressure()->bool {return scalars[2].x>0.5;}
 fn fine_active(i:u32)->bool {
  let main_root=u32(scalars[2].z) | (u32(scalars[2].w)<<16u);
- return mask[i]!=0u && ((mask[i]&3u)==1u || (mean_free_pressure() && (mask[i]>>2u)==main_root));
+ return mask[i]!=0u && ((mask[i]&3u)==1u || (mean_free_pressure() && (scalars[2].x>1.5 || (mask[i]>>2u)==main_root)));
 }
 fn edge(q:vec3<i32>,axis:u32,sign:i32,d:vec3<u32>,offset:u32,fine:bool)->f32 {
  var face=q;if sign>0 {face[axis]+=1;}face=canonical(face,d);

@@ -109,6 +109,40 @@ pub(super) fn anchors(
     (components, gauge)
 }
 
+/// Build packed member lists for the smaller disconnected Neumann blocks.
+/// One workgroup per block bounds the cost of their independent reductions.
+/// Larger lists use the existing pinned-row solve.
+pub(super) fn secondary_table(
+    mask: &[u32],
+    components: usize,
+    fluid_cells: u64,
+    gauge: &mut PressureGauge,
+) -> Vec<u32> {
+    gauge.secondary_count = 0;
+    if !(2..=512).contains(&components)
+        || gauge.largest_pinned_size > 65536
+        || fluid_cells - u64::from(gauge.size) > 1_000_000
+    {
+        return Vec::new();
+    }
+    let mut members = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    for (i, &value) in mask.iter().enumerate() {
+        if value != 0 && value >> 2 != gauge.root {
+            members.entry(value >> 2).or_default().push(i as u32);
+        }
+    }
+    gauge.secondary_count = members.len() as u32;
+    let mut table = vec![0; members.len() * 4];
+    for (k, values) in members.values().enumerate() {
+        // Five vec4 diagnostics precede this table in the existing binding.
+        table[4 * k] = 20 + table.len() as u32;
+        table[4 * k + 1] = values.len() as u32;
+        table.extend_from_slice(values);
+    }
+    table.resize(table.len().next_multiple_of(4), 0);
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

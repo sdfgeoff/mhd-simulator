@@ -126,7 +126,7 @@ struct PressureGauge {
     root: u32,
     size: u32,
     largest_pinned_size: u32,
-    padding: u32,
+    secondary_count: u32,
 }
 
 struct PressureConvergence {
@@ -371,7 +371,25 @@ impl FluidState {
             }
         }
         let reference_probe_mm = best.1;
-        let (components, gauge) = anchors(&mut mask, grid.dims, config.periodic);
+        let (components, mut gauge) = anchors(&mut mask, grid.dims, config.periodic);
+        let mut secondary_table =
+            connectivity::secondary_table(&mask, components, fluid_cells, &mut gauge);
+        let optional_bytes = secondary_table.len() as u64 * 4;
+        if optional_bytes > 0
+            && (80 + optional_bytes > u64::from(limits.max_storage_buffer_binding_size)
+                || 80 + optional_bytes > limits.max_buffer_size
+                || context
+                    .ensure_memory(
+                        bytes + optional_bytes,
+                        "Fluid working buffers with component lists",
+                    )
+                    .is_err())
+        {
+            secondary_table.clear();
+            gauge.secondary_count = 0;
+        }
+        let extra_bytes = secondary_table.len() as u64 * 4;
+        let bytes = bytes + extra_bytes;
         let force = if config.use_em_force {
             let field = force
                 .ok_or("Compute electromagnetics first, then select a recorded force frame")?;
@@ -479,7 +497,15 @@ impl FluidState {
         let scratch = buffer("Predicted face velocities", nf * 16);
         let work = buffer("Pressure PCG state", n * 16);
         let partials = buffer("Fluid reductions", nf.max(n).div_ceil(256) * 48);
-        let scalars = buffer("Fluid diagnostics", 80);
+        let scalars = buffer(
+            "Fluid diagnostics and pressure component lists",
+            80 + extra_bytes,
+        );
+        if extra_bytes > 0 {
+            context
+                .queue
+                .write_buffer(&scalars, 80, bytemuck::cast_slice(&secondary_table));
+        }
         let result = buffer("Fluid display fields", n * 64);
         let previous = buffer("Velocity checkpoint", nf * 16);
         let checkpoint = buffer("Fluid field / advector checkpoint", (n * 64).max(nf * 16));
@@ -933,6 +959,19 @@ impl FluidState {
             self.fluid_cells = mask.iter().filter(|v| **v != 0).count() as u64;
             (self.components, self.params.gauge) =
                 anchors(&mut mask, self.grid.dims, self.config.periodic);
+            let table = connectivity::secondary_table(
+                &mask,
+                self.components,
+                self.fluid_cells,
+                &mut self.params.gauge,
+            );
+            if 80 + table.len() as u64 * 4 > self.scalars.size() {
+                self.params.gauge.secondary_count = 0;
+            } else if !table.is_empty() {
+                self.context
+                    .queue
+                    .write_buffer(&self.scalars, 80, bytemuck::cast_slice(&table));
+            }
             self.context
                 .queue
                 .write_buffer(&self._mask, 0, bytemuck::cast_slice(&mask));
@@ -1079,7 +1118,12 @@ impl FluidState {
                 pass.dispatch_workgroups(group_count.div_ceil(256), 1, 1);
             }
             pass.set_pipeline(&self.pipelines[stage]);
-            pass.dispatch_workgroups(g[0], g[1], g[2]);
+            let extra = if stage == "pressure_residual_mean" {
+                self.params.gauge.secondary_count
+            } else {
+                0
+            };
+            pass.dispatch_workgroups(g[0] + extra, g[1], g[2]);
         }
     }
     fn convergence(&self) -> Result<PressureConvergence, String> {

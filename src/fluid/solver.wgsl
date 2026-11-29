@@ -57,7 +57,7 @@ fn capillary_force(pos:vec3<i32>,axis:u32)->f32 {
 }
 // initial.w is inverse connected-fluid count in mean-free pressure mode.
 fn mean_free_pressure()->bool {return p.initial.w>0.0;}
-fn floating_cell(i:u32)->bool {return mean_free_pressure() && (mask[i]>>2u)==p.gauge.x;}
+fn floating_cell(i:u32)->bool {return mean_free_pressure() && (p.gauge.w>0u || (mask[i]>>2u)==p.gauge.x);}
 fn diagonal(pos:vec3<i32>)->f32 {
     var d=0.0;
     for(var axis=0u;axis<3u;axis++) {for(var sign=-1;sign<=1;sign+=2) {var q=pos;q[axis]+=sign;if fluid(q) {var fp=pos;if sign>0 {fp[axis]+=1;}d+=mobility(fp,axis);}}}
@@ -213,7 +213,7 @@ fn pressure_guess(@builtin(global_invocation_id) gid:vec3<u32>) {
     if i<p.dims.w {work[i]=vec4<f32>(0.0);}
     if i==0u {
         scalars[1].w=0.0;
-        scalars[2].x=select(0.0,1.0,mean_free_pressure());
+        scalars[2].x=select(0.0,select(1.0,2.0,p.gauge.w>0u),mean_free_pressure());
         // MG shares this f32 packet. Two exact 16-bit halves cover every root index.
         scalars[2].z=f32(p.gauge.x&65535u);
         scalars[2].w=f32(p.gauge.x>>16u);
@@ -232,7 +232,7 @@ fn pressure_refresh(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_
         work[i].y=r;work[i].z=r/d;
         let physical=-p.physical.x*p.physical.x*divergence(pos,true);
         let true_residual=physical-laplacian(pos,0u);
-        sum=vec4<f32>(r*r/d,true_residual*true_residual,physical*physical,select(0.0,r,floating_cell(i)));
+        sum=vec4<f32>(r*r/d,true_residual*true_residual,physical*physical,select(0.0,r,(mask[i]>>2u)==p.gauge.x));
     }
     reduce[l]=sum;let total=sum_group(l);if l==0u {partials[group_id(group)]=total;}
 }
@@ -264,7 +264,7 @@ fn update(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation
             // Search lanes stay read-only across invocations during this update.
             work[i].x=v.x+a*(v.z-work[mask[i]>>2u].z);work[i].y=r;work[i].w=diagonal;
         } else {work[i]=vec4<f32>(v.x+a*v.z,r,v.z,diagonal);}
-        sum=vec4<f32>(r*r/diagonal,r*r,0.0,select(0.0,r,floating_cell(i)));
+        sum=vec4<f32>(r*r/diagonal,r*r,0.0,select(0.0,r,(mask[i]>>2u)==p.gauge.x));
     }
     reduce[l]=sum;let total=sum_group(l);if l==0u {partials[group_id(group)]=total;}
 }

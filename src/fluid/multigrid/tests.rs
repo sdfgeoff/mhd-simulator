@@ -756,3 +756,63 @@ fn pressure_mode_follows_topology_and_reuses_multigrid_storage() {
         }
     }
 }
+
+#[test]
+fn secondary_neumann_components_project_a_manufactured_gradient() {
+    let _lock = crate::gpu_test_lock();
+    let dims = [18u32, 10, 6];
+    let config = FluidConfig {
+        periodic: [false; 3],
+        acceleration_m_s2: [0.; 3],
+        ..Default::default()
+    };
+    let (gpu, mut volume, _, _) = crate::surface::tests::box_fixture(
+        DomainSettings {
+            min_mm: [0.; 3],
+            max_mm: dims.map(|n| 1000. * n as f32),
+            cell_mm: 1000.,
+        },
+        &default_materials(),
+    );
+    let ids: Vec<u32> = (0..dims.iter().product())
+        .map(|i| {
+            if matches!(i % dims[0], 4 | 12) {
+                0
+            } else {
+                config.material_id
+            }
+        })
+        .collect();
+    volume.materials = gpu
+        .context
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Three disconnected chambers"),
+            contents: bytemuck::cast_slice(&ids),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+    let mut state = FluidState::new(gpu.context.clone(), &volume, config, None).unwrap();
+    assert_eq!(state.params.gauge.secondary_count, 2);
+    let mask_bytes = read_bytes(&state.context, &state._mask, 0, state._mask.size()).unwrap();
+    let mask = bytemuck::cast_slice(&mask_bytes);
+    state.configure_pressure_projection();
+    state.dispatch(&[("pressure_coefficients", groups(state.params.faces[3]))]);
+    let candidate = manufactured_gradient(&state, mask, false);
+    let norm = |v: &[[f32; 4]]| {
+        v.iter()
+            .flat_map(|v| &v[..3])
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    for multigrid in [false, true] {
+        state.force_multigrid = Some(multigrid);
+        state
+            .context
+            .queue
+            .write_buffer(&state.scratch, 0, bytemuck::cast_slice(&candidate));
+        state.project(false).unwrap();
+        let velocity = packets(&state.context, &state.velocity);
+        assert!(norm(&velocity) / norm(&candidate) < 2e-4);
+    }
+}

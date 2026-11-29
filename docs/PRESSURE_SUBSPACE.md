@@ -3,13 +3,16 @@
 A connected, closed or periodic pressure graph has one constant null vector.
 The solver now treats that mode explicitly with mean-free residuals. It keeps
 the original reference cell to choose a pressure gauge, while retaining every
-physical equation in the largest connected component. Each remaining component
-has an independent pinned reference.
+physical equation in the largest connected component. When the remaining
+components fit the sparse work lists, each receives its own mean-free reduction.
+Each list has one GPU workgroup and stores one index per cell. A topology
+change rebuilds the lists. If the lists exceed the available storage or work
+bounds, the smaller components use their independent pinned references.
 
 ## Equation and iteration
 
 For the weighted graph Laplacian `A`, let `P = I - 11ᵀ/N`. Each CG residual is
-projected with `P` on that component and the identity on the remaining components.
+projected with `P` separately on each floating component and the identity on pinned components.
 Jacobi or the existing fixed symmetric multigrid cycle `M`
 induces the positive preconditioner `P M P` on the constant-orthogonal subspace.
 Search vectors can carry a constant because `A` annihilates it and the residual
