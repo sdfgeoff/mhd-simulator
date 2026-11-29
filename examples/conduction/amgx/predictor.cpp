@@ -145,6 +145,34 @@ int main(int argc, char **argv) {
       fillrow(k, true);
     }
     row[rows] = val.size();
+    // The optional lagged hierarchy only supplies a preconditioner. Both the
+    // fine operator and change of variables track the current wetting state.
+    const bool lagged = std::getenv("MHD_AMGX_LAGGED_HIERARCHY") != nullptr;
+    std::vector<float> inv_sqrt, scaled;
+    std::vector<int> adjacent_rows;
+    auto scale_diagonal = [&](int k) {
+      inv_sqrt[k] = 1.f / std::sqrt(val[row[k + 1] - 1]);
+    };
+    auto scale_row = [&](int k) {
+      for (int p = row[k]; p < row[k + 1]; ++p)
+        scaled[p] = (val[p] * inv_sqrt[k]) * inv_sqrt[col[p]];
+    };
+    if (lagged) {
+      inv_sqrt.resize(rows);
+      scaled.resize(val.size());
+      std::vector<unsigned char> affected(rows);
+      for (int k : changing)
+        for (int p = row[k]; p < row[k + 1]; ++p)
+          affected[col[p]] = 1; // includes the row's diagonal
+      for (int k = 0; k < rows; ++k) {
+        scale_diagonal(k);
+        if (affected[k])
+          adjacent_rows.push_back(k);
+      }
+      for (int k = 0; k < rows; ++k)
+        scale_row(k);
+    }
+    auto &coefficients = lagged ? scaled : val;
     ck(AMGX_initialize());
     ck(AMGX_register_print_callback(loglib));
     AMGX_config_handle conf;
@@ -159,7 +187,7 @@ int main(int argc, char **argv) {
     ck(AMGX_vector_create(&x, res, AMGX_mode_dFFI));
     ck(AMGX_solver_create(&solver, res, AMGX_mode_dFFI, conf));
     ck(AMGX_matrix_upload_all(mat, rows, row[rows], 1, 1, row.data(),
-                              col.data(), val.data(), nullptr));
+                              col.data(), coefficients.data(), nullptr));
     ck(AMGX_solver_setup(solver, mat));
     ck(AMGX_vector_bind(b, mat));
     ck(AMGX_vector_bind(x, mat));
@@ -193,9 +221,16 @@ int main(int argc, char **argv) {
         }
         for (int k : changing)
           fillrow(k, false);
-        ck(AMGX_matrix_replace_coefficients(mat, rows, row[rows], val.data(),
-                                            nullptr));
-        ck(AMGX_solver_resetup(solver, mat));
+        if (lagged) {
+          for (int k : changing)
+            scale_diagonal(k);
+          for (int k : adjacent_rows)
+            scale_row(k);
+        }
+        ck(AMGX_matrix_replace_coefficients(mat, rows, row[rows],
+                                            coefficients.data(), nullptr));
+        if (!lagged)
+          ck(AMGX_solver_resetup(solver, mat));
         send(&ready, 1);
         continue;
       }
@@ -204,6 +239,9 @@ int main(int argc, char **argv) {
       get(packet.data(), n);
       for (int k = 0; k < rows; k++)
         active[k] = packet[vertices[k]];
+      if (lagged)
+        for (int k = 0; k < rows; ++k)
+          active[k] *= inv_sqrt[k];
       ck(AMGX_vector_upload(b, rows, 1, active.data()));
       ck(AMGX_vector_set_zero(x, rows, 1));
       ck(AMGX_solver_solve_with_0_initial_guess(solver, b, x));
@@ -212,6 +250,9 @@ int main(int argc, char **argv) {
       if (st != AMGX_SOLVE_SUCCESS)
         throw std::runtime_error("unconverged external predictor");
       ck(AMGX_vector_download(x, active.data()));
+      if (lagged)
+        for (int k = 0; k < rows; ++k)
+          active[k] *= inv_sqrt[k];
       std::fill(packet.begin(), packet.end(), 0.f);
       for (int k = 0; k < rows; k++)
         packet[vertices[k]] = active[k];

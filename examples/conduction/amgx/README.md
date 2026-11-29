@@ -31,3 +31,21 @@ Run the existing `conduction_flow` command with these environment variables. Uns
 A prototype of this approach on the RTX 3060 Laptop GPU advanced the first 12 steps of the 120 A case in 57.92 s of coupled stepping. The matched baseline at commit `5d34435` took 144.38 s. These timings include the pressure and viscosity changes on the research branch. Charge alone took 21.20 s and 88.44 s respectively. At 36 µs the liquid-weighted relative velocity difference was 0.0162%, the maximum absolute liquid-fraction difference was 0.00000284, and the fluid masks matched. Initial CAD setup and final export are excluded. This short comparison covers the start of the forward pulse.
 
 The 200-step comparison covered the complete 400 µs forward pulse, the reverse pulse, and the first 0.6 ms of fluid motion. The reference took 1,866.40 s and the candidate took 1,415.09 s (1.32×). At step 79, AMGX exhausted device memory updating the hierarchy on the 6 GiB laptop GPU. Native CG completed the remaining steps. The two runs had 179.855 and 179.795 nL below the exit, with mean downward outlet velocities of 1.07498 and 1.07466 m/s. Liquid-weighted velocity differed by 0.0305% in relative L2 norm. Both columns were attached at the saved endpoint. The electrical energy-balance defects were −4.00 and −1.33 µJ respectively, comparable to the approximately 3.06 µJ of mechanical work.
+
+### Retaining the coarse hierarchy
+
+Set `MHD_AMGX_LAGGED_HIERARCHY=1` to symmetrically scale the fine operator
+by its current diagonal and reuse the coarse preconditioner across coefficient
+updates. The right-hand side and returned correction use the matching change
+of variables. Rows adjacent to changed diagonal entries also receive updated
+scaling. Wetting outside the reserved support still triggers a new hierarchy.
+
+With this policy and `MHD_COMPACT_FLUID_ROLLBACK=1`, the same RTX 3060 Laptop
+GPU advanced the 200-step benchmark in 977.09 s versus 1,866.40 s on
+`5d34435` (1.91×). The physical fine-grid residual and terminal tests accepted
+every step. The helper supplied corrections on all 200 steps and rebuilt its
+support six times. Charge took 361.17 s and the coupled fluid step took
+615.91 s, including 548.20 s for the two pressure projections. The 0.6 ms
+candidate and reference liquid-weighted velocities differed by 0.0483% in
+relative L2 norm. The original and candidate summed absolute per-step
+electrical work-balance errors were 4.1665 and 0.00150 µJ respectively.
