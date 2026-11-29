@@ -96,23 +96,64 @@ def field_difference(ref_path, candidate_path, dims):
     }
 
 
-def compare(reference, candidate, exit_z):
+def validate_postpulse_schedule(status, rows):
+    """Check the native fixed drive and tail clocks against each accepted step."""
+    elapsed = 0.0
+    driven = []
+    dose = 0.0
+    impulse = 0.0
+    for row in rows:
+        in_drive = elapsed < status["tail_transition_not_before_s"]
+        dt = float(row["timestep_s"])
+        command = float(row["command_A"])
+        expected_dt = status["timestep_s"] if in_drive else status["tail_timestep_s"]
+        if not np.isclose(dt, expected_dt, rtol=1e-10, atol=0):
+            raise ValueError(f"Unexpected timestep at step {row['step']}")
+        elapsed += dt
+        if not np.isclose(elapsed, float(row["time_s"]), rtol=1e-10, atol=1e-15):
+            raise ValueError(f"Inconsistent accepted clock at step {row['step']}")
+        if in_drive:
+            driven.append((dt, command))
+        elif command != 0:
+            raise ValueError("Postpulse comparison requires an unpowered tail")
+        dose += command**2 * dt
+        impulse += command * dt
+    return driven, {"command_charge_C": impulse, "command_squared_integral_A2s": dose}
+
+
+def compare(reference, candidate, exit_z, compare_tail=False):
     a, b = [assess(path, exit_z) for path in (reference, candidate)]
-    for key in ("grid", "project", "accepted_steps", "timestep_s", "tail_timestep_s",
-                "charge_requested_relative_tolerance", "contact_resistivity_ohm_m2",
-                "cu_ss_contact_resistivity_ohm_m2"):
+    settings = ["grid", "project", "timestep_s", "charge_requested_relative_tolerance",
+                "contact_resistivity_ohm_m2", "cu_ss_contact_resistivity_ohm_m2"]
+    if compare_tail:
+        settings.extend(["peak_A", "positive_duration_s", "rise_s", "pulse_start_s",
+                         "frequency_hz", "retract_fraction", "retract_delay_s", "terminal_boundary",
+                         "terminal_x_cell_indices", "uniform_acceleration_m_s2", "periodic_fluid_axes"])
+    else:
+        settings.extend(["accepted_steps", "tail_timestep_s"])
+    for key in settings:
         if a[1][key] != b[1][key]:
             raise ValueError(f"Different run setting {key}: {a[1][key]} vs {b[1][key]}")
-    for key in ("dims", "origin_m", "cell_m", "time_s", "materials", "bodies"):
+    for key in ("dims", "origin_m", "cell_m", "materials", "bodies"):
         if a[3][key] != b[3][key]:
             raise ValueError(f"Different final frame {key}")
-    for u, v in zip(a[2], b[2], strict=True):
-        if any(float(u[k]) != float(v[k]) for k in ("time_s", "timestep_s", "command_A")):
-            raise ValueError(f"Different drive or timestep at step {u['step']}")
+    if compare_tail:
+        if a[1]["frequency_hz"] or not np.isclose(a[3]["time_s"], b[3]["time_s"], rtol=1e-10, atol=0):
+            raise ValueError("A tail comparison needs one pulse and matching final times")
+        prefix_a, a[0]["drive"] = validate_postpulse_schedule(a[1], a[2])
+        prefix_b, b[0]["drive"] = validate_postpulse_schedule(b[1], b[2])
+        if prefix_a != prefix_b:
+            raise ValueError("Driven timesteps or commands differ")
+    else:
+        if a[3]["time_s"] != b[3]["time_s"]:
+            raise ValueError("Different final frame time")
+        for u, v in zip(a[2], b[2], strict=True):
+            if any(float(u[k]) != float(v[k]) for k in ("time_s", "timestep_s", "command_A")):
+                raise ValueError(f"Different drive or timestep at step {u['step']}")
     return {
         "reference": a[0],
         "candidate": b[0],
-        "coupled_step_speedup": a[0]["stepping_s"]/b[0]["stepping_s"],
+        ("equal_horizon_speedup" if compare_tail else "coupled_step_speedup"): a[0]["stepping_s"]/b[0]["stepping_s"],
         "final_fields": field_difference(a[4], b[4], a[3]["dims"]),
     }
 
@@ -122,6 +163,9 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--exit-z-mm", required=True, type=float)
+    parser.add_argument("--compare-postpulse-timestep", action="store_true",
+                        help="Allow different timesteps only after the same single drive pulse")
     args = parser.parse_args()
-    print(json.dumps(compare(args.reference, args.candidate, args.exit_z_mm * 1e-3),
+    print(json.dumps(compare(args.reference, args.candidate, args.exit_z_mm * 1e-3,
+                             args.compare_postpulse_timestep),
                      indent=2, allow_nan=False))
