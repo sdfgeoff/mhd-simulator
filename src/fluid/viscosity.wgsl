@@ -80,16 +80,29 @@ fn stress_acceleration(q:vec3<i32>,i:u32,cached:bool)->f32 {
  }
  return divergence/(p.physical.x*face_density(q,i));
 }
+// The three shear viscosities at each edge are shared by adjacent MAC
+// control volumes. Cache them only for the stability reduction. The later
+// stress tensor reuses this workspace after the reduction has finished.
 @compute @workgroup_size(256)
-fn viscosity_bound(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){
+fn viscosity_edges(@builtin(global_invocation_id) g:vec3<u32>){
+ let i=flat_id(g);if i>=p.dims.w{return;}let q=decode(i,p.dims.xyz);
+ work[i]=vec4<f32>(edge_mu(q,0u,1u),edge_mu(q,0u,2u),edge_mu(q,1u,2u),0.);
+ output_fields[i].pressure.w=dynamic_mu(q);
+}
+fn bound_edge(q:vec3<i32>,a:u32,b:u32,cached:bool)->f32{
+ let at=wrap_cell(q);
+ if cached && valid_cell(at){return work[index(at,p.dims.xyz)][a+b-1u];}
+ return edge_mu(q,a,b);
+}
+fn bound_partial(g:vec3<u32>,l:u32,group:vec3<u32>,cached:bool){
  if group_id(group)>=(p.faces.w+255u)/256u{return;}
  let i=flat_id(g);var bound=0.0;
  if i<p.faces.w {
   let q=decode(i,p.faces.xyz);
   for(var component=0u;component<3u;component++){if open_face(q,component){
-   var left=q;left[component]-=1;var sum=dynamic_mu(q)+dynamic_mu(left);
+   var left=q;left[component]-=1;var sum=coefficient_mu(q,cached)+coefficient_mu(left,cached);
    for(var j=0u;j<3u;j++){if j!=component{
-    var upper=q;upper[j]+=1;sum+=edge_mu(q,component,j)+edge_mu(upper,component,j);
+    var upper=q;upper[j]+=1;sum+=bound_edge(q,component,j,cached)+bound_edge(upper,component,j,cached);
    }}
    // Absolute row-sum bound of rho^-1 div(tau). Symmetry gives real
    // nonpositive eigenvalues; dt*bound<=1.8 stays inside Euler's stability disk.
@@ -101,17 +114,25 @@ fn viscosity_bound(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_inv
  if l==0u{partials[group_id(group)]=reduce[0];}
 }
 @compute @workgroup_size(256)
+fn viscosity_bound(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){bound_partial(g,l,group,false);}
+@compute @workgroup_size(256)
+fn viscosity_bound_cached(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){bound_partial(g,l,group,true);}
+@compute @workgroup_size(256)
 fn viscosity_bound_reduce(@builtin(local_invocation_index) l:u32){
  var bound=0.0;for(var i=l;i<(p.faces.w+255u)/256u;i+=256u){bound=max(bound,partials[i].x);}
  reduce[l]=vec4<f32>(bound,0.0,0.0,0.0);workgroupBarrier();
  for(var d=128u;d>0u;d/=2u){if l<d{reduce[l].x=max(reduce[l].x,reduce[l+d].x);}workgroupBarrier();}
  if l==0u{scalars[0]=reduce[0];}
 }
-@compute @workgroup_size(256)
-fn stress_diffuse(@builtin(global_invocation_id) g:vec3<u32>){
+fn diffuse_face(g:vec3<u32>,cached:bool){
  let i=flat_id(g);if i>=p.faces.w{return;}let q=decode(i,p.faces.xyz);var out=vec4<f32>(0.0);
  for(var axis=0u;axis<3u;axis++){if open_face(q,axis){
-  out[axis]=face(q,axis,true)+p.physical.y*stress_acceleration(q,axis,false);
+  out[axis]=face(q,axis,true)+p.physical.y*stress_acceleration(q,axis,cached);
  }}
  velocity[i]=out;
 }
+
+@compute @workgroup_size(256)
+fn stress_diffuse(@builtin(global_invocation_id) g:vec3<u32>){diffuse_face(g,false);}
+@compute @workgroup_size(256)
+fn stress_diffuse_cached(@builtin(global_invocation_id) g:vec3<u32>){diffuse_face(g,true);}

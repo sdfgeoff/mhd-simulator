@@ -530,9 +530,10 @@ impl FluidState {
             "initialize",
             "predict",
             "viscous",
-            "viscosity_bound",
             "viscosity_bound_reduce",
-            "stress_diffuse",
+            "stress_diffuse_cached",
+            "viscosity_edges",
+            "viscosity_bound_cached",
             "pressure_coefficients",
             "pressure_residual_mean",
             "pressure_reduce_blocks",
@@ -591,9 +592,14 @@ impl FluidState {
         let pipelines = entries
             .into_iter()
             .chain(
-                ["stress_original_probe", "stress_cached_probe"]
-                    .into_iter()
-                    .filter(|_| cfg!(test)),
+                [
+                    "viscosity_bound",
+                    "stress_diffuse",
+                    "stress_original_probe",
+                    "stress_cached_probe",
+                ]
+                .into_iter()
+                .filter(|_| cfg!(test)),
             )
             .map(|entry| {
                 (
@@ -1064,7 +1070,10 @@ impl FluidState {
         let group_count = self.params.dims[3].div_ceil(256);
         for &(stage, g) in stages {
             if group_count >= 4096
-                && matches!(stage, "initial_reduce" | "alpha_reduce" | "beta_reduce" | "pressure_residual_mean")
+                && matches!(
+                    stage,
+                    "initial_reduce" | "alpha_reduce" | "beta_reduce" | "pressure_residual_mean"
+                )
             {
                 pass.set_pipeline(&self.pipelines["pressure_reduce_blocks"]);
                 pass.dispatch_workgroups(group_count.div_ceil(256), 1, 1);
@@ -1291,6 +1300,7 @@ impl FluidState {
             .stage(crate::profile::Stage::Viscosity);
         self.diagnostics.viscous_substeps = 0;
         let faces = groups(self.params.faces[3]);
+        let mut material_cached = false;
         let count = if let Some(bound) = self
             .global_viscous_bound()
             .filter(|b| self.config.dt_s * b <= 1.8)
@@ -1302,10 +1312,12 @@ impl FluidState {
             1.
         } else {
             self.dispatch(&[
-                ("viscosity_bound", faces),
+                ("viscosity_edges", groups(self.params.dims[3])),
+                ("viscosity_bound_cached", faces),
                 ("viscosity_bound_reduce", [1, 1, 1]),
             ]);
             let bytes = read_bytes(&self.context, &self.scalars, 0, 4)?;
+            material_cached = true;
             let bound = bytemuck::pod_read_unaligned::<f32>(&bytes);
             if !bound.is_finite() || bound < 0. {
                 return Err("Nonfinite viscous stability bound".into());
@@ -1352,13 +1364,18 @@ impl FluidState {
             .context
             .device
             .create_command_encoder(&Default::default());
+        let stress = self.stabilized.as_ref().unwrap();
+        if !material_cached {
+            stress.cache_coefficients(&self.context, &mut enc, faces);
+        }
         for _ in 0..count {
+            stress.cache_tensor(&self.context, &mut enc, faces, 0);
             {
                 let mut pass = self
                     .context
                     .compute_pass(&mut enc, Some("Viscous stress substep"));
                 pass.set_bind_group(0, &self.bind, &[]);
-                pass.set_pipeline(&self.pipelines["stress_diffuse"]);
+                pass.set_pipeline(&self.pipelines["stress_diffuse_cached"]);
                 pass.dispatch_workgroups(faces[0], faces[1], faces[2]);
             }
             enc.copy_buffer_to_buffer(&self.velocity, 0, &self.scratch, 0, self.velocity.size());

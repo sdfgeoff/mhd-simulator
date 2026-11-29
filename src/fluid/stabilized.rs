@@ -222,7 +222,7 @@ impl StabilizedGpu {
                 .copy_from_slice(bytemuck::bytes_of(row));
         }
         context.queue.write_buffer(&self.uniform, 0, &data);
-        self.cache_coefficients(context, encoder, faces);
+        // The stability reduction has already cached the fixed cell viscosities.
         self.cache_tensor(context, encoder, faces, 0);
         {
             let mut pass = context.compute_pass(encoder, Some("Initial stress stage state"));

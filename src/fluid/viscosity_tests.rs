@@ -460,6 +460,17 @@ fn material_bound_covers_gpu_stencil_with_fraction_roundoff_and_walls() {
             ]);
             let bytes = read_bytes(&gpu.context, &state.scalars, 0, 4).unwrap();
             let measured = bytemuck::pod_read_unaligned::<f32>(&bytes) as f64;
+            state.dispatch(&[
+                ("viscosity_edges", groups(state.params.dims[3])),
+                ("viscosity_bound_cached", groups(state.params.faces[3])),
+                ("viscosity_bound_reduce", [1, 1, 1]),
+            ]);
+            let bytes = read_bytes(&gpu.context, &state.scalars, 0, 4).unwrap();
+            let cached = bytemuck::pod_read_unaligned::<f32>(&bytes) as f64;
+            assert!(
+                (measured - cached).abs() <= 8. * f32::EPSILON as f64 * measured,
+                "Cached stability bound {cached}, reference {measured}"
+            );
             assert!(
                 measured <= upper,
                 "GPU bound {measured} exceeds material bound {upper}, densities {rho_l}/{rho_g}, periodic {periodic:?}"
