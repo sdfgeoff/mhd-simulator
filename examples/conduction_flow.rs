@@ -250,7 +250,7 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
     run.export_fields(&volume, &p.model, &out.join("frame-00000000"))?;
     let rise = 20e-6_f64.min(duration / 4.);
     let mut csv = String::from(
-        "step,time_s,command_A,current_A,voltage_V,joule_W,mechanical_W,field_power_defect_W,max_u_m_s,liquid_volume_m3,charge_iterations,charge_true_residual,pressure_iterations,timestep_s,charge_boundary_current_defect,charge_unit_boundary_current_defect,charge_motional_boundary_imbalance_A,return_current_A\n",
+        "step,time_s,command_A,current_A,voltage_V,joule_W,mechanical_W,field_power_defect_W,max_u_m_s,liquid_volume_m3,charge_iterations,charge_true_residual,pressure_iterations,timestep_s,charge_boundary_current_defect,charge_unit_boundary_current_defect,charge_motional_boundary_imbalance_A,return_current_A,charge_predictor_iterations\n",
     );
     let mut fluid_energy_csv = String::from(
         "step,time_s,kinetic_J,surface_energy_estimate_J,fluid_EM_work_J,body_work_J,fluid_external_work_J,capillary_work_J,area_work_mismatch_J,discrete_fluid_loss_J,electrical_source_work_J,electrical_joule_J,lagged_electrical_mechanical_J\n",
@@ -267,7 +267,9 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
     let mut max_motion_imbalance_a = 0_f32;
     let mut max_port_imbalance_a = 0_f32;
     let mut error: Option<String> = None;
-    let mut costs = String::from("step,charge_wall_ms,fluid_wall_ms,unit_basis_ms,motional_basis_ms,velocity_projection_ms,transport_projection_ms\n");
+    let mut costs = String::from(
+        "step,charge_wall_ms,fluid_wall_ms,unit_basis_ms,motional_basis_ms,velocity_projection_ms,transport_projection_ms\n",
+    );
     for step in 1..=steps {
         let next_dt = if run.time_s >= pulse_start_s + duration * 4. / 3. + retract_delay_s {
             tail_dt_s
@@ -359,7 +361,7 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
         let fluid = run.fluid.as_ref().unwrap();
         let material_volume = run.surface.as_ref().unwrap().diagnostics.volume_m3;
         csv.push_str(&format!(
-            "{step},{},{command},{},{voltage},{},{},{},{},{material_volume},{},{},{},{},{},{},{},{}\n",
+            "{step},{},{command},{},{voltage},{},{},{},{},{material_volume},{},{},{},{},{},{},{},{},{}\n",
             run.time_s,
             s[0],
             s[2],
@@ -373,7 +375,8 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
             current.boundary_current_defect,
             current.unit_boundary_current_defect,
             current.motional_boundary_current_imbalance_a,
-            s[1]
+            s[1],
+            current.predictor_iterations
         ));
         if step % 10 == 0 {
             println!(
@@ -389,6 +392,7 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
         let onset_checkpoint =
             pulse_start_s > 0. && (run.time_s - pulse_start_s).abs() <= 0.5 * p.run.dt_s;
         if step % field_every == 0 || step == steps || onset_checkpoint {
+            current.prepare_export(step == steps);
             if let Err(e) =
                 run.export_fields(&volume, &p.model, &out.join(format!("frame-{step:08}")))
             {

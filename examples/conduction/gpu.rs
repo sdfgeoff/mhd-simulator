@@ -5,6 +5,9 @@ use mhd_workbench::{
     gpu::{GpuContext, read_bytes},
 };
 use std::collections::HashMap;
+#[path = "amgx/process.rs"]
+mod predictor_process;
+use predictor_process::Predictor;
 use wgpu::util::DeviceExt;
 
 pub const SOLVER_VERSION: &str = "conservative-split-f32-pair-interface-v3";
@@ -41,6 +44,10 @@ pub struct Conduction {
     has_material_groups: bool,
     dispatch_row_width: u32,
     compact: bool,
+    predictor_enabled: bool,
+    pub predictor_iterations: u32,
+    phase_updates: Vec<u8>,
+    predictor: Option<Predictor>,
 }
 impl Conduction {
     pub fn new(
@@ -187,22 +194,32 @@ impl Conduction {
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
+        let predictor_enabled =
+            compact && n >= 256 && std::env::var_os("MHD_CHARGE_PREDICTOR").is_some();
         let properties = context
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("DC conductivity and terminals"),
                 contents: bytemuck::cast_slice(properties_cells),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: if predictor_enabled {
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::STORAGE
+                },
             });
-        let storage = |label, size| {
+        let storage = |label, size, extra_usage| {
             context.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | extra_usage,
                 mapped_at_creation: false,
             })
         };
-        let work = storage("DC PCG vectors", u64::from(n) * 16);
+        let work = storage(
+            "DC PCG vectors",
+            u64::from(n) * 16,
+            wgpu::BufferUsages::empty(),
+        );
         let group_count = n.div_ceil(256);
         let scratch_bytes = 16
             * (2 * u64::from(group_count)
@@ -218,15 +235,22 @@ impl Conduction {
         let partials = storage(
             "DC partial sums, diagonal and conducting workgroups",
             scratch_bytes,
+            wgpu::BufferUsages::empty(),
         );
-        let scalars = storage("DC scalars", 64);
+        let scalars = storage("DC scalars", 64, wgpu::BufferUsages::empty());
         let result = storage(
             "DC current force and heating",
             u64::from(n) * if compact { 16 } else { 64 },
+            if predictor_enabled {
+                wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::empty()
+            },
         );
         let unit_potential = storage(
             "DC compensated unit and motional potential predictors",
             u64::from(n) * 16,
+            wgpu::BufferUsages::empty(),
         );
         let layout = context
             .device
@@ -320,7 +344,13 @@ impl Conduction {
             "collect_ports",
             "collect_fields",
             "fields_reduce",
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            ["pack_residual", "apply_guess", "restore_guess"]
+                .into_iter()
+                .filter(|_| predictor_enabled),
+        ) {
             pipes.insert(
                 name,
                 context
@@ -334,6 +364,31 @@ impl Conduction {
                         cache: None,
                     }),
             );
+        }
+        if predictor_enabled {
+            let source = include_str!("phase_changes.wgsl")
+                .replace("DISPATCH_ROW_WIDTH", &format!("{dispatch_row_width}u"));
+            let module = context
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Coupled conductivity updates"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            for name in ["clear_changes", "update_changed_phase"] {
+                pipes.insert(
+                    name,
+                    context
+                        .device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(name),
+                            layout: Some(&pipeline_layout),
+                            module: &module,
+                            entry_point: Some(name),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        }),
+                );
+            }
         }
         let list_shader = context
             .device
@@ -379,6 +434,11 @@ impl Conduction {
             has_material_groups: groups.is_some(),
             dispatch_row_width,
             compact,
+            predictor_enabled,
+            predictor_iterations: 0,
+
+            phase_updates: Vec::new(),
+            predictor: None,
         })
     }
     fn dispatch(&self, commands: &[(&str, u32)]) {
@@ -445,8 +505,13 @@ impl Conduction {
         self.params.extra[1] = self.params.physical[2];
         self.write_params();
         let mut preparation = Vec::with_capacity(4);
+        let collect_changes = update_phase && self.predictor.is_some();
         if update_phase {
-            preparation.push(("update_phase", groups));
+            if collect_changes {
+                preparation.extend([("clear_changes", 1), ("update_changed_phase", groups)]);
+            } else {
+                preparation.push(("update_phase", groups));
+            }
             preparation.push(("prepare_diagonal", groups.div_ceil(4)));
             if compact_work {
                 preparation.extend([("reset_count", 1), ("list_groups", groups)]);
@@ -460,6 +525,22 @@ impl Conduction {
         self.dispatch(&preparation);
         self.iterations = 0;
         let initial_scalars = self.scalar_values()?;
+        if collect_changes {
+            let count = read_bytes(&self.context, &self.result, 0, 4)?;
+            let count = u32::from_ne_bytes(count.try_into().unwrap());
+            if count > self.params.dims[3] {
+                return Err("phase update list overflow".into());
+            }
+            if count > 0 {
+                let changes = read_bytes(&self.context, &self.result, 4, u64::from(count) * 8)?;
+                if self.phase_updates.len() + changes.len() >= self.params.dims[3] as usize * 8 {
+                    self.predictor.take();
+                    self.phase_updates.clear();
+                } else {
+                    self.phase_updates.extend_from_slice(&changes);
+                }
+            }
+        }
         if update_phase {
             let active = initial_scalars[3][3].to_bits();
             // Dense domains avoid the extra list lookup. Both paths keep the
@@ -490,6 +571,47 @@ impl Conduction {
             }
             self.clear_cg_partials();
             self.tighten_iteration_target();
+        }
+        if self.predictor_enabled {
+            for _ in 0..4 {
+                let before = self.relative_residual;
+                if let Err(error) = self.predict_correction() {
+                    eprintln!("External predictor disabled: {error}");
+                    self.predictor_enabled = false;
+                    self.predictor.take();
+                    break;
+                }
+                self.dispatch(&[("true_residual", groups), ("initial_reduce", 1)]);
+                let scalar = self.scalar_values()?[0];
+                self.relative_residual = (scalar[1] / scalar[2].max(1e-38)).sqrt();
+                if !self.relative_residual.is_finite() || self.relative_residual > before {
+                    self.dispatch(&[
+                        ("restore_guess", groups),
+                        ("true_residual", groups),
+                        ("initial_reduce", 1),
+                    ]);
+                    let scalar = self.scalar_values()?[0];
+                    self.relative_residual = (scalar[1] / scalar[2].max(1e-38)).sqrt();
+                    self.clear_cg_partials();
+                    break;
+                }
+                if self.relative_residual <= self.params.physical[2] {
+                    if self.boundary_current_conserved()? {
+                        return Ok(());
+                    }
+                    eprintln!(
+                        "External basis {} terminal defect {:e}, imbalance {:e} A",
+                        self.params.control[0],
+                        self.boundary_current_defect,
+                        self.boundary_current_imbalance_a
+                    );
+                    self.tighten_iteration_target();
+                }
+                self.clear_cg_partials();
+                if self.relative_residual >= before * 0.95 {
+                    break;
+                }
+            }
         }
         for batch in 0..self.max_iterations / 32 {
             let mut commands = Vec::new();
@@ -539,6 +661,56 @@ impl Conduction {
             terminal[0] * amperes,
             terminal[1] * amperes
         ))
+    }
+    /// Release the optional CUDA hierarchy before a field export that needs
+    /// the same device memory. Warm native potentials remain in the solver.
+    pub fn prepare_export(&mut self, final_frame: bool) {
+        if self.predictor.is_some()
+            && (final_frame
+                || self
+                    .context
+                    .memory_status()
+                    .is_some_and(|m| m.available_bytes < 64 * 1024 * 1024))
+        {
+            self.predictor.take();
+            self.phase_updates.clear();
+        }
+    }
+    fn predict_correction(&mut self) -> Result<(), String> {
+        let n = self.params.dims[3];
+        if let Some(existing) = self.predictor.as_mut()
+            && !self.phase_updates.is_empty()
+        {
+            if !existing
+                .update(&self.phase_updates)
+                .map_err(|e| e.to_string())?
+            {
+                self.predictor.take();
+            }
+            self.phase_updates.clear();
+        }
+        if self.predictor.is_none() {
+            let cells = read_bytes(&self.context, &self.buffers[1], 0, u64::from(n) * 8)?;
+            let header = [
+                bytemuck::bytes_of(&self.params.dims),
+                bytemuck::bytes_of(&self.params.physical),
+                bytemuck::bytes_of(&self.params.interface),
+            ];
+            self.predictor = Some(Predictor::start(header, &cells).map_err(|e| e.to_string())?);
+            self.phase_updates.clear();
+        }
+        self.dispatch(&[("pack_residual", n.div_ceil(1024))]);
+        let mut packet = read_bytes(&self.context, &self.result, 0, u64::from(n) * 4)?;
+        let count = self
+            .predictor
+            .as_mut()
+            .expect("initialized predictor")
+            .solve(&mut packet)
+            .map_err(|e| e.to_string())?;
+        self.predictor_iterations = self.predictor_iterations.saturating_add(count);
+        self.context.queue.write_buffer(&self.result, 0, &packet);
+        self.dispatch(&[("apply_guess", n.div_ceil(256))]);
+        Ok(())
     }
     fn tighten_iteration_target(&mut self) {
         // The recursive CG stop must not freeze the iteration while the
@@ -600,6 +772,8 @@ impl Conduction {
         if !resistance_ohm_m2.is_finite() || resistance_ohm_m2 < 0. {
             return Err("Invalid contact resistivity".into());
         }
+        self.predictor.take();
+        self.phase_updates.clear();
         self.params.physical[3] = resistance_ohm_m2;
         self.write_params();
         Ok(())
@@ -619,6 +793,8 @@ impl Conduction {
         {
             return Err("Invalid pair resistance or missing material groups".into());
         }
+        self.predictor.take();
+        self.phase_updates.clear();
         self.params.interface = [a as f32, b as f32, value, 1.];
         self.write_params();
         Ok(())
@@ -666,6 +842,7 @@ impl Conduction {
         if !current_a.is_finite() {
             return Err("Nonfinite commanded current".into());
         }
+        self.predictor_iterations = 0;
         let unit_start = std::time::Instant::now();
         self.params.control[0] = 0;
         self.params.physical[1] = 1.;
@@ -753,6 +930,7 @@ fn shader_source(compact: bool) -> String {
     if !compact {
         return s;
     }
+    let s = s + include_str!("guess.wgsl");
     s.replace("bias:array<Field>", "bias:array<vec4<f32>>")
         .replace("output:array<Field>", "output:array<vec4<f32>>")
         .replace("bias[i].b", "bias[i]")
@@ -877,6 +1055,72 @@ mod optimization_tests {
             }
         }
     }
+    /// The compact path may predict either electrical basis. A uniform bar
+    /// makes voltage and integrated Joule power independently calculable.
+    #[test]
+    #[ignore = "requires a configured external electrical predictor"]
+    fn predictor_matches_series_resistance_as_liquid_conductivity_changes() {
+        let context = GpuContext::headless().unwrap();
+        let dims = [32, 8, 4];
+        let n = dims.iter().product::<u32>() as usize;
+        let h = 1e-4_f32;
+        let sigma = 2.2_f32;
+        let cells: Vec<_> = (0..n)
+            .map(|i| {
+                [
+                    sigma,
+                    match i % 32 {
+                        0 => 0.5,
+                        31 => -0.5,
+                        _ => 3.,
+                    },
+                ]
+            })
+            .collect();
+        let input = |label, usage| {
+            context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: n as u64 * 64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let bias = input("Zero magnetic field", wgpu::BufferUsages::STORAGE);
+        let flow = input(
+            "Uniform liquid fraction",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let mut solver =
+            Conduction::new_compact_with_groups(context.clone(), dims, h, &cells, &bias, None)
+                .unwrap();
+        solver.set_relative_tolerance(1e-6).unwrap();
+        solver.attach_flow(&flow).unwrap();
+        let mut total_iterations = 0;
+        for (alpha, amperes) in [(1., 100.), (0.5, -25.), (0.8, 80.)] {
+            let packet = vec![
+                CellField {
+                    applied: [0., 0., alpha, 0.],
+                    ..Default::default()
+                };
+                n
+            ];
+            context
+                .queue
+                .write_buffer(&flow, 0, bytemuck::cast_slice(&packet));
+            let (voltage, stats) = solver.solve_current(amperes).unwrap();
+            // Thirty interior cells and two half terminal cells in series.
+            let resistance = (30. / alpha + 1.) / (32. * h * sigma * 1e6);
+            assert!((voltage / (amperes * resistance) - 1.).abs() < 2e-4);
+            assert!((stats[2] / (amperes * amperes * resistance) - 1.).abs() < 2e-4);
+            assert!(solver.unit_boundary_current_defect <= 1e-5);
+            total_iterations += solver.predictor_iterations;
+        }
+        assert!(
+            total_iterations > 0,
+            "fixture must exercise the external solve"
+        );
+    }
+
     #[test]
     fn optimized_ports_compact_packets_and_submission_window_match_reference() {
         let context = GpuContext::headless().unwrap();
