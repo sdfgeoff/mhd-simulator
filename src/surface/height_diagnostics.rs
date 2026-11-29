@@ -97,7 +97,7 @@ fn height_plane(@builtin(global_invocation_id) g:vec3<u32>){let i=flat(g);if i>=
             &s.fields[0],
             &s.fields[1],
             &s.normals,
-            &s.checkpoint,
+            s.checkpoint.as_ref().unwrap(),
             &s.stats,
         ]
         .iter()

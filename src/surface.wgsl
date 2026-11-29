@@ -13,8 +13,7 @@ var<workgroup> sums:array<vec4<f32>,256>;
 var<workgroup> bounds:array<vec4<f32>,256>;
 @compute @workgroup_size(256)
 fn initialize(@builtin(global_invocation_id) g:vec3<u32>){let i=flat(g);if i<p.dims.w{output_field[i]=vec4<f32>(select(0.0,1.0,original[i]==p.choice.x),0.0,0.0,0.0);}}
-@compute @workgroup_size(256)
-fn normal(@builtin(global_invocation_id) g:vec3<u32>){let i=flat(g);if i>=p.dims.w{return;}let q=point(i);if wall(i){normals[i]=vec4<f32>(0.);return;}var grad=vec3<f32>(0.0);
+fn compute_normal(i:u32){if i>=p.dims.w{return;}let q=point(i);if wall(i){normals[i]=vec4<f32>(0.);return;}var grad=vec3<f32>(0.0);
  for(var z=-1;z<=1;z++){for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
  let o=vec3<i32>(x,y,z);let w=select(vec3<f32>(1.0),vec3<f32>(2.0),o==vec3<i32>(0));let a=alpha(q+o,q);
  grad+=vec3<f32>(f32(x)*w.y*w.z,f32(y)*w.x*w.z,f32(z)*w.x*w.y)*a;
@@ -71,8 +70,7 @@ fn interface_normal(q:vec3<i32>,outward:vec3<f32>)->vec3<f32>{
  }
  return base;
 }
-@compute @workgroup_size(256)
-fn curvature(@builtin(global_invocation_id) g:vec3<u32>){let i=flat(g);if i>=p.dims.w{return;}let q=point(i);var k=0.0;
+fn compute_curvature(i:u32){if i>=p.dims.w{return;}let q=point(i);var k=0.0;
  for(var axis=0u;axis<3u;axis++){var l=q;var r=q;l[axis]-=1;r[axis]+=1;var nl=normals[index(bounded(l))][axis];var nr=normals[index(bounded(r))][axis];
  if inside(l)&&wall(index(bounded(l))){nl=-normals[i][axis];}if inside(r)&&wall(index(bounded(r))){nr=-normals[i][axis];}
  if !periodic(axis) {if l[axis]<0 {nl=-nl;}if r[axis]>=i32(p.dims[axis]){nr=-nr;}}
@@ -192,4 +190,66 @@ fn collect(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invocation_
 fn reduce(@builtin(local_invocation_index) l:u32){let n=(p.dims.w+255u)/256u;var s=vec4<f32>(0.0);var b=vec4<f32>(1e30,-1e30,0.0,0.0);
  for(var i=l;i<n;i+=256u){s+=stats[i*2u];let v=stats[i*2u+1u];b=vec4<f32>(min(b.x,v.x),max(b.yz,v.yz),0.0);}
  sums[l]=s;bounds[l]=b;workgroupBarrier();for(var d=128u;d>0u;d/=2u){if l<d{sums[l]+=sums[l+d];bounds[l]=vec4<f32>(min(bounds[l].x,bounds[l+d].x),max(bounds[l].yz,bounds[l+d].yz),0.0);}workgroupBarrier();}if l==0u{stats[n*2u]=sums[0];stats[n*2u+1u]=bounds[0];}
+}
+
+@compute @workgroup_size(256)
+fn normal(@builtin(global_invocation_id) g:vec3<u32>){compute_normal(flat(g));}
+@compute @workgroup_size(256)
+fn curvature(@builtin(global_invocation_id) g:vec3<u32>){compute_curvature(flat(g));}
+
+// Reduce all nonzero fractions, including roundoff and invalid values. The
+// existing diagnostics scratch is available until collect runs after curvature.
+var<workgroup> wet_min:array<vec3<u32>,256>;
+var<workgroup> wet_max:array<vec3<u32>,256>;
+fn reduce_wet(l:u32){
+    workgroupBarrier();
+    for(var d=128u;d>0u;d/=2u){
+        if l<d {wet_min[l]=min(wet_min[l],wet_min[l+d]);wet_max[l]=max(wet_max[l],wet_max[l+d]);}
+        workgroupBarrier();
+    }
+}
+@compute @workgroup_size(256)
+fn wet_groups(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){
+    let i=flat(g);var lo=p.dims.xyz;var hi=vec3<u32>(0u);
+    if i<p.dims.w && input_field[i].x!=0.0 {lo=vec3<u32>(point(i));hi=lo;}
+    wet_min[l]=lo;wet_max[l]=hi;reduce_wet(l);
+    let gi=group.x+256u*group.y;
+    if l==0u && gi<(p.dims.w+255u)/256u {
+        stats[2u*gi]=vec4<f32>(vec3<f32>(wet_min[0]),0.);
+        stats[2u*gi+1u]=vec4<f32>(vec3<f32>(wet_max[0]),0.);
+    }
+}
+@compute @workgroup_size(256)
+fn wet_reduce(@builtin(local_invocation_index) l:u32){
+    let count=(p.dims.w+255u)/256u;var lo=p.dims.xyz;var hi=vec3<u32>(0u);
+    for(var i=l;i<count;i+=256u){
+        lo=min(lo,vec3<u32>(stats[2u*i].xyz));
+        hi=max(hi,vec3<u32>(stats[2u*i+1u].xyz));
+    }
+    wet_min[l]=lo;wet_max[l]=hi;reduce_wet(l);
+    if l==0u {
+        stats[2u*count]=vec4<f32>(vec3<f32>(wet_min[0]),0.);
+        stats[2u*count+1u]=vec4<f32>(vec3<f32>(wet_max[0]),0.);
+    }
+}
+fn outside_wet(i:u32,halo:i32)->bool{
+    let q=point(i);let base=2u*((p.dims.w+255u)/256u);
+    let lo=vec3<i32>(stats[base].xyz);
+    let hi=vec3<i32>(stats[base+1u].xyz);
+    return any(q<lo-vec3<i32>(halo)) || any(q>hi+vec3<i32>(halo));
+}
+@compute @workgroup_size(256)
+fn bounded_normal(@builtin(global_invocation_id) g:vec3<u32>){
+    let i=flat(g);if i>=p.dims.w{return;}
+    // The one-cell gradient stencil can mirror a further eleven cells at CAD walls.
+    if outside_wet(i,12){normals[i]=vec4<f32>(0.);return;}
+    compute_normal(i);
+}
+@compute @workgroup_size(256)
+fn bounded_curvature(@builtin(global_invocation_id) g:vec3<u32>){
+    let i=flat(g);if i>=p.dims.w{return;}
+    // The divergence uses the normals of the adjacent cells. A zero center
+    // normal also disables the height-function correction.
+    if outside_wet(i,13){let f=input_field[i];output_field[i]=vec4<f32>(f.x,0.,f.zw);return;}
+    compute_curvature(i);
 }

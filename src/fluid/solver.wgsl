@@ -297,8 +297,9 @@ fn phase_faces(@builtin(global_invocation_id) gid:vec3<u32>){
     let i=flat_id(gid);if i>=p.faces.w{return;}let pos=decode(i,p.faces.xyz);var v=velocity[i];
     for(var axis=0u;axis<3u;axis++){if !open_face(pos,axis){v[axis]=0.0;}}velocity[i]=v;
 }
-@compute @workgroup_size(256)
-fn fields(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>) {
+// Preview uses the same arithmetic as publication. No accepted cell is
+// overwritten until the finite diagnostics and component reductions pass.
+fn evaluate_fields(gid:vec3<u32>,l:u32,group:vec3<u32>,write_fields:bool,reduce_stats:bool) {
     if group_id(group)>=count_groups() {return;}
     let i=flat_id(gid);var stats=vec4<f32>(0.0);var other=vec4<f32>(0.0);var max_face=0.0;var melt=0.0;
     if i<p.dims.w {
@@ -317,14 +318,21 @@ fn fields(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation
             stats=vec4<f32>(speed,abs(div),div*div,0.5*select(p.physical.w,density(pos),p.surface.x>0.5)*face_energy*p.physical.x*p.physical.x*p.physical.x);
             other=vec4<f32>(abs(pressure),div,length(force),select(0.0,1.0,bad));
         }
-        output_fields[i]=out;
+        if write_fields {output_fields[i]=out;}
     }
+    if !reduce_stats {return;}
     reduce[l]=stats;reduce_b[l]=other;reduce_c[l]=vec4<f32>(max_face,melt,0.0,0.0);workgroupBarrier();
     for(var s=128u;s>0u;s/=2u) {
         if l<s {reduce[l]=vec4<f32>(max(reduce[l].xy,reduce[l+s].xy),reduce[l].zw+reduce[l+s].zw);reduce_b[l]=vec4<f32>(max(reduce_b[l].x,reduce_b[l+s].x),reduce_b[l].y+reduce_b[l+s].y,max(reduce_b[l].z,reduce_b[l+s].z),reduce_b[l].w+reduce_b[l+s].w);reduce_c[l]=vec4<f32>(max(reduce_c[l].x,reduce_c[l+s].x),reduce_c[l].y+reduce_c[l+s].y,0.0,0.0);}workgroupBarrier();
     }
     if l==0u {partials[group_id(group)]=reduce[0];partials[count_groups()+group_id(group)]=reduce_b[0];partials[2u*count_groups()+group_id(group)]=reduce_c[0];}
 }
+@compute @workgroup_size(256)
+fn fields(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){evaluate_fields(gid,l,group,true,true);}
+@compute @workgroup_size(256)
+fn preview_fields(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){evaluate_fields(gid,l,group,false,true);}
+@compute @workgroup_size(256)
+fn commit_fields(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) l:u32,@builtin(workgroup_id) group:vec3<u32>){evaluate_fields(gid,l,group,true,false);}
 @compute @workgroup_size(256)
 fn diagnostics(@builtin(local_invocation_index) l:u32) {
     var a=vec4<f32>(0.0);var b=vec4<f32>(0.0);var c=vec4<f32>(0.0);

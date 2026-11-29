@@ -727,3 +727,129 @@ fn geometric_sphere_translation_converges_without_mass_renormalization() {
     assert!(errors[1] < 0.6 * errors[0], "{errors:?}");
     assert!(errors[1] < 0.05, "{errors:?}");
 }
+
+#[test]
+fn shared_momentum_flux_and_bounded_geometry_match_closed_box_transport() {
+    let _lock = crate::gpu_test_lock();
+    let n = 40u32;
+    let (gpu, volume, _, _) = fixture(n);
+    let fd = n + 1;
+    let phase = sphere(n, Vec3::new(0.04, 0.08, 0.1), 0.065);
+    let mut initial = vec![[0f32; 4]; fd.pow(3) as usize];
+    for (i, u) in initial.iter_mut().enumerate() {
+        let i = i as u32;
+        let q = [i % fd, i / fd % fd, i / (fd * fd)];
+        for axis in 0..3 {
+            if q[axis] > 0 && q.iter().all(|&v| v < n) {
+                let v = q[(axis + 1) % 3] as f32;
+                u[axis] = (v * 0.7).sin() * 0.02;
+            }
+        }
+    }
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let buffer = |bytes: &[u8]| {
+        gpu.context
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Closed-box transport fixture"),
+                contents: bytes,
+                usage,
+            })
+    };
+    let mask = buffer(bytemuck::cast_slice(&vec![1u32; n.pow(3) as usize]));
+    let run = |optimized| {
+        let (mut surface, _) = SurfaceState::with_transport_options(
+            gpu.context.clone(),
+            &volume,
+            3,
+            [false; 3],
+            optimized,
+            optimized,
+            optimized,
+        )
+        .unwrap();
+        let velocity = buffer(bytemuck::cast_slice(&initial));
+        let scratch = buffer(bytemuck::cast_slice(&initial));
+        let mut frozen = initial.clone();
+        if optimized {
+            frozen.resize(initial.len() + phase.len(), [0.; 4]);
+        }
+        let advector = buffer(bytemuck::cast_slice(&frozen));
+        gpu.context
+            .queue
+            .write_buffer(surface.field(), 0, bytemuck::cast_slice(&phase));
+        surface.refresh(&volume).unwrap();
+        surface
+            .advance_transport(
+                &volume,
+                &advector,
+                None,
+                0.0125,
+                0.02,
+                Some(MomentumTransport {
+                    velocity: &velocity,
+                    scratch: &scratch,
+                    advector: &advector,
+                    mask: &mask,
+                    density: [7000., 1.],
+                }),
+            )
+            .unwrap();
+        let accepted_fields = [&velocity, surface.field(), &surface.normals]
+            .map(|b| read_bytes(&gpu.context, b, 0, b.size()).unwrap());
+        assert_eq!(surface.checkpoint.is_none(), optimized);
+        let accepted =
+            read_bytes(&gpu.context, surface.field(), 0, surface.field().size()).unwrap();
+        let mut invalid = initial.clone();
+        invalid[(fd * (fd + 1) + 1) as usize][0] = 100.;
+        let bytes = bytemuck::cast_slice(&invalid);
+        gpu.context.queue.write_buffer(&advector, 0, bytes);
+        gpu.context.queue.write_buffer(&velocity, 0, bytes);
+        let rejected = surface.advance_transport(
+            &volume,
+            &advector,
+            None,
+            1.,
+            0.,
+            Some(MomentumTransport {
+                velocity: &velocity,
+                scratch: &scratch,
+                advector: &advector,
+                mask: &mask,
+                density: [7000., 1.],
+            }),
+        );
+        assert!(rejected.is_err());
+        assert_eq!(
+            read_bytes(&gpu.context, surface.field(), 0, surface.field().size()).unwrap(),
+            accepted
+        );
+        assert_eq!(
+            read_bytes(&gpu.context, &velocity, 0, velocity.size()).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            read_bytes(&gpu.context, &advector, 0, velocity.size()).unwrap(),
+            bytes
+        );
+        accepted_fields
+    };
+    let reference = run(false);
+    let candidate = run(true);
+    for ((expected, observed), field) in
+        reference
+            .iter()
+            .zip(&candidate)
+            .zip(["velocity", "interface", "normals"])
+    {
+        let a: &[f32] = bytemuck::cast_slice(expected);
+        let b: &[f32] = bytemuck::cast_slice(observed);
+        let mut worst = 0f32;
+        for (&x, &y) in a.iter().zip(b) {
+            assert!(x.is_finite() && y.is_finite(), "{field}: {x}, {y}");
+            worst = worst.max((x - y).abs() / (1.0 + x.abs()));
+        }
+        assert!(worst < 1e-6, "{field} differs by {worst}");
+    }
+}

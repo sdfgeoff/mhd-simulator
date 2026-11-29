@@ -198,3 +198,21 @@ The earlier local-block preconditioner trials remain on a
 [separate research branch](https://github.com/sdfgeoff/mhd-simulator/blob/research/em-tile-preconditioner-20261118/docs/EM_TILE_RESEARCH.md).
 They reduced iterations but did not establish an overall advantage, so the
 production EM method remains Jacobi-CG.
+
+## Coupled rollback storage and interface passes
+
+The coupled surface solver can checkpoint interface momentum in unused fluid
+checkpoint space. Standalone surface runs allocate their own checkpoint.
+Setting `MHD_COMPACT_FLUID_ROLLBACK=1` saves the pressure lanes and delays
+allocation of the viscosity stage backup until stabilized viscosity needs it.
+Failed steps restore the previous accepted fields before a retry. In a
+12-step full-assembly run on the RTX 3060 Laptop GPU, compact storage freed
+about 541 MiB for the external electrical solver. The decoded final fluid
+field had the same SHA-256 as the run with the original rollback storage.
+
+Two optional interface passes can be enabled independently by setting
+`MHD_SHARED_MOMENTUM_FLUX=1` or `MHD_BOUNDED_INTERFACE_GEOMETRY=1`.
+The first reuses face fluxes on closed domains. The second limits interface
+geometry work using the occupied bounds and stencil halo. With both enabled,
+the same 12 steps took 55.80 s versus 57.75 s. The maximum absolute change in
+liquid fraction was 5.96e-8. This timing covers 36 µs of motion.

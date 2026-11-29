@@ -379,7 +379,7 @@ fn cylinder_gpu_moments_match_initial_geometry_on_both_field_buffers() {
             &s.fields[1],
             &s.normals,
             &s.stats,
-            &s.checkpoint,
+            s.checkpoint.as_ref().unwrap(),
         ]
         .iter()
         .map(|b| read_bytes(&s.context, b, 0, b.size()).unwrap())
@@ -673,7 +673,7 @@ fn cylinder_curvature_gpu_reduction_matches_readback() {
             &s.fields[1],
             &s.normals,
             &s.stats,
-            &s.checkpoint,
+            s.checkpoint.as_ref().unwrap(),
         ]
         .iter()
         .map(|b| read_bytes(&s.context, b, 0, b.size()).unwrap())

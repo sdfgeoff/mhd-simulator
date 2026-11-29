@@ -63,7 +63,7 @@ pub struct SurfaceState {
     fields: [wgpu::Buffer; 2],
     current: usize,
     normals: wgpu::Buffer,
-    checkpoint: wgpu::Buffer,
+    checkpoint: Option<wgpu::Buffer>,
     stats: wgpu::Buffer,
     zero: wgpu::Buffer,
     zero_output: wgpu::Buffer,
@@ -71,6 +71,8 @@ pub struct SurfaceState {
     layout: wgpu::BindGroupLayout,
     id_pipeline: wgpu::ComputePipeline,
     momentum_pipeline: wgpu::ComputePipeline,
+    shared_momentum_pipelines: Option<[wgpu::ComputePipeline; 2]>,
+    bounded_geometry: bool,
 }
 // Keep diagnostic entry points on the same shader dependencies as production.
 fn shader_source() -> String {
@@ -130,6 +132,34 @@ impl SurfaceState {
         material: u32,
         periodic: [bool; 3],
     ) -> Result<(Self, Volume), String> {
+        Self::with_checkpoint_policy(context, volume, material, periodic, false)
+    }
+    pub(crate) fn with_checkpoint_policy(
+        context: GpuContext,
+        volume: &Volume,
+        material: u32,
+        periodic: [bool; 3],
+        share_checkpoint: bool,
+    ) -> Result<(Self, Volume), String> {
+        Self::with_transport_options(
+            context,
+            volume,
+            material,
+            periodic,
+            std::env::var_os("MHD_BOUNDED_INTERFACE_GEOMETRY").is_some(),
+            std::env::var_os("MHD_SHARED_MOMENTUM_FLUX").is_some(),
+            share_checkpoint,
+        )
+    }
+    fn with_transport_options(
+        context: GpuContext,
+        volume: &Volume,
+        material: u32,
+        periodic: [bool; 3],
+        bound_interface_work: bool,
+        share_momentum_flux: bool,
+        share_checkpoint: bool,
+    ) -> Result<(Self, Volume), String> {
         let boundary_flags = periodic
             .iter()
             .enumerate()
@@ -151,7 +181,7 @@ impl SurfaceState {
             n * 16,
             n * 16,
             n * 16,
-            n * 16,
+            if share_checkpoint { 0 } else { n * 16 },
             128,
             (n.div_ceil(256) + 1) * 32,
             n * 4,
@@ -190,7 +220,8 @@ impl SurfaceState {
             buffer("Liquid occupancy B", n * 16),
         ];
         let normals = buffer("Interface normal", n * 16);
-        let checkpoint = buffer("Accepted interface checkpoint", n * 16);
+        let checkpoint =
+            (!share_checkpoint).then(|| buffer("Accepted interface checkpoint", n * 16));
         let stats = buffer("Interface reductions", (n.div_ceil(256) + 1) * 32);
         let zero = buffer("Absent interface input", 64);
         let zero_output = buffer("Absent transport output", 64);
@@ -230,6 +261,9 @@ impl SurfaceState {
                 bind_group_layouts: &[&layout],
                 push_constant_ranges: &[],
             });
+        let bounded_geometry = boundary_flags & 28 == 0
+            && grid.dims.iter().all(|&n| n <= 1 << 24)
+            && bound_interface_work;
         let pipelines = [
             "initialize",
             "normal",
@@ -242,6 +276,16 @@ impl SurfaceState {
             "reduce",
         ]
         .into_iter()
+        .chain(
+            [
+                "wet_groups",
+                "wet_reduce",
+                "bounded_normal",
+                "bounded_curvature",
+            ]
+            .into_iter()
+            .filter(|_| bounded_geometry),
+        )
         .map(|name| {
             (
                 name,
@@ -284,6 +328,21 @@ impl SurfaceState {
                     compilation_options: Default::default(),
                     cache: None,
                 });
+        let shared_momentum_pipelines =
+            (params.choice[3] & 28 == 0 && share_momentum_flux).then(|| {
+                ["cache_momentum_flux", "apply_momentum_flux"].map(|stage| {
+                    context
+                        .device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(stage),
+                            layout: None,
+                            module: &momentum_shader,
+                            entry_point: Some(stage),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        })
+                })
+            });
         let idshader = context
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -323,6 +382,8 @@ impl SurfaceState {
             layout,
             id_pipeline,
             momentum_pipeline,
+            shared_momentum_pipelines,
+            bounded_geometry,
         };
         s.dispatch(volume, None, None, &["initialize"]);
         s.current = 1;
@@ -353,7 +414,7 @@ impl SurfaceState {
     pub fn working_bytes(&self) -> u64 {
         self.fields.iter().map(wgpu::Buffer::size).sum::<u64>()
             + self.normals.size()
-            + self.checkpoint.size()
+            + self.checkpoint.as_ref().map_or(0, wgpu::Buffer::size)
             + self.stats.size()
             + self.uniform.size()
             + self.zero.size()
@@ -404,7 +465,7 @@ impl SurfaceState {
             pass.set_bind_group(0, &bind, &[]);
             for name in entries {
                 pass.set_pipeline(&self.pipelines[name]);
-                let g = if *name == "reduce" {
+                let g = if matches!(*name, "reduce" | "wet_reduce") {
                     [1, 1, 1]
                 } else {
                     groups(self.params.dims[3])
@@ -415,7 +476,21 @@ impl SurfaceState {
         self.context.queue.submit(Some(enc.finish()));
     }
     pub fn refresh(&mut self, volume: &Volume) -> Result<(), String> {
-        self.dispatch(volume, None, None, &["normal", "curvature"]);
+        if self.bounded_geometry {
+            self.dispatch(
+                volume,
+                None,
+                None,
+                &[
+                    "wet_groups",
+                    "wet_reduce",
+                    "bounded_normal",
+                    "bounded_curvature",
+                ],
+            );
+        } else {
+            self.dispatch(volume, None, None, &["normal", "curvature"]);
+        }
         self.current = 1 - self.current;
         self.dispatch(volume, None, None, &["collect", "reduce"]);
         let data = read_bytes(
@@ -533,6 +608,30 @@ impl SurfaceState {
                 return Err("Interface enthalpy transport requires matching distinct ping-pong buffers and a rollback checkpoint".into());
             }
         }
+        // The fluid rollback buffer holds only the frozen face velocities
+        // during transport. Its unused tail can preserve the complete accepted
+        // occupancy until all three sweeps pass, including GPU-side rejection.
+        let field_bytes = self.field().size();
+        let shared = momentum.filter(|m| {
+            self.checkpoint.is_none()
+                && m.advector.size().saturating_sub(m.velocity.size()) >= field_bytes
+        });
+        let (checkpoint, offset) = if let Some(m) = shared {
+            (m.advector.clone(), m.velocity.size())
+        } else {
+            if self.checkpoint.is_none() {
+                self.context
+                    .ensure_memory(field_bytes, "Standalone interface rollback buffer")?;
+                self.checkpoint =
+                    Some(self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Accepted interface checkpoint"),
+                        size: field_bytes,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    }));
+            }
+            (self.checkpoint.as_ref().unwrap().clone(), 0)
+        };
         let old = self.diagnostics.volume_m3;
         let old_diagnostics = self.diagnostics.clone();
         let old_divergence = self.step_divergence_m3;
@@ -540,7 +639,7 @@ impl SurfaceState {
             .context
             .device
             .create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(self.field(), 0, &self.checkpoint, 0, self.field().size());
+        enc.copy_buffer_to_buffer(self.field(), 0, &checkpoint, offset, field_bytes);
         if let Some(t) = thermal {
             enc.copy_buffer_to_buffer(t.input, 0, t.checkpoint, 0, t.input.size());
         }
@@ -564,7 +663,12 @@ impl SurfaceState {
                     (t.output, t.input)
                 }
             });
-            self.dispatch(volume, Some(velocity), heat, &["sweep_planes", "cache_flux", "sweep"]);
+            self.dispatch(
+                volume,
+                Some(velocity),
+                heat,
+                &["sweep_planes", "cache_flux", "sweep"],
+            );
             if let Some(m) = momentum {
                 self.dispatch_momentum(m, sweep);
             }
@@ -575,7 +679,7 @@ impl SurfaceState {
                 .context
                 .device
                 .create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&self.checkpoint, 0, self.field(), 0, self.field().size());
+            enc.copy_buffer_to_buffer(&checkpoint, offset, self.field(), 0, field_bytes);
             if let Some(m) = momentum {
                 enc.copy_buffer_to_buffer(m.advector, 0, m.velocity, 0, m.velocity.size());
             }
@@ -587,7 +691,9 @@ impl SurfaceState {
             self.step_divergence_m3 = old_divergence;
             return Err(e);
         }
-        if let Some(m) = momentum {
+        if let Some(m) = momentum
+            && self.shared_momentum_pipelines.is_none()
+        {
             let mut enc = self
                 .context
                 .device
@@ -606,41 +712,51 @@ impl SurfaceState {
         } else {
             (m.scratch, m.velocity)
         };
-        let buffers = [
-            (0, &self.uniform),
-            (2, self.field()),
-            (3, &self.fields[1 - self.current]),
-            (4, m.advector),
-            (5, input),
-            (6, output),
-            (7, &self.normals),
-            (8, m.mask),
-        ];
-        let bind = self
-            .context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Shared liquid/momentum flux"),
-                layout: &self.momentum_pipeline.get_bind_group_layout(0),
-                entries: &buffers
-                    .iter()
-                    .map(|&(binding, b)| wgpu::BindGroupEntry {
-                        binding,
-                        resource: b.as_entire_binding(),
-                    })
-                    .collect::<Vec<_>>(),
-            });
         let mut enc = self
             .context
             .device
             .create_command_encoder(&Default::default());
-        {
+        let count = self.grid.dims.map(|n| n + 1).iter().product();
+        let g = groups(count);
+        let mut stage = |pipeline: &wgpu::ComputePipeline,
+                         input: &wgpu::Buffer,
+                         output: &wgpu::Buffer,
+                         uses_next: bool| {
+            let buffers = [
+                (0, &self.uniform),
+                (2, self.field()),
+                (3, &self.fields[1 - self.current]),
+                (4, m.advector),
+                (5, input),
+                (6, output),
+                (7, &self.normals),
+                (8, m.mask),
+            ];
+            let bind = self
+                .context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Shared liquid/momentum flux"),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &buffers
+                        .iter()
+                        .filter(|(binding, _)| *binding != 3 || uses_next)
+                        .map(|&(binding, b)| wgpu::BindGroupEntry {
+                            binding,
+                            resource: b.as_entire_binding(),
+                        })
+                        .collect::<Vec<_>>(),
+                });
             let mut pass = self.context.compute_pass(&mut enc, None);
-            pass.set_pipeline(&self.momentum_pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            let count = self.grid.dims.map(|n| n + 1).iter().product();
-            let g = groups(count);
             pass.dispatch_workgroups(g[0], g[1], g[2]);
+        };
+        if let Some([cache, apply]) = &self.shared_momentum_pipelines {
+            stage(cache, m.velocity, m.scratch, false);
+            stage(apply, m.scratch, m.velocity, true);
+        } else {
+            stage(&self.momentum_pipeline, input, output, true);
         }
         self.context.queue.submit(Some(enc.finish()));
     }

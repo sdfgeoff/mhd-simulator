@@ -247,6 +247,14 @@ impl RunState {
         let [x, y, z] = volume.dims.map(u64::from);
         let n = x * y * z;
         let nf = (x + 1) * (y + 1) * (z + 1);
+        let checkpoint_bytes = crate::fluid::checkpoint_bytes(
+            n,
+            nf,
+            &fluid_config,
+            std::env::var_os("MHD_COMPACT_FLUID_ROLLBACK").is_some(),
+        );
+        let share_interface_checkpoint =
+            fluid_present && fluid_config.advection && checkpoint_bytes >= (nf + n) * 16;
         let edges = x * (y + 1) * (z + 1) + (x + 1) * y * (z + 1) + (x + 1) * (y + 1) * z;
         let mut working = volume.persistent_bytes;
         if em_enabled {
@@ -263,7 +271,7 @@ impl RunState {
                 context.device.limits().min_uniform_buffer_offset_alignment,
             );
             working += n * 84
-                + (n * 64).max(nf * 16)
+                + checkpoint_bytes
                 + nf * 48
                 + nf.max(n).div_ceil(256) * 48
                 + 80
@@ -273,7 +281,8 @@ impl RunState {
             working += n * 192 + (n.div_ceil(256) + 1) * 48;
         }
         if fluid_config.surface.enabled {
-            working += n * 68 + (n.div_ceil(256) + 1) * 32;
+            working +=
+                n * (if share_interface_checkpoint { 52 } else { 68 }) + (n.div_ceil(256) + 1) * 32;
         }
         if config.prescribed_jet.is_some() {
             working += n * 64 + 80;
@@ -320,11 +329,12 @@ impl RunState {
             return Err("Attach heaters/thermostats to static CAD solids; source attachment to moving liquid is not defined".into());
         }
         let (mut surface, dynamic_volume) = if fluid_config.surface.enabled && fluid_present {
-            let (s, v) = crate::surface::SurfaceState::with_periodic_boundaries(
+            let (s, v) = crate::surface::SurfaceState::with_checkpoint_policy(
                 context.clone(),
                 volume,
                 fluid_config.material_id,
                 fluid_config.periodic,
+                share_interface_checkpoint,
             )?;
             (Some(s), Some(v))
         } else {

@@ -88,3 +88,44 @@ fn momentum(@builtin(global_invocation_id) g:vec3<u32>){
  }
  transported[i]=out;
 }
+
+// Each lower-face transport is used twice by adjacent dual control volumes.
+// The frozen advector is separate from carried, so the correction stage can
+// update each velocity in place after every trace has been stored in scratch.
+@compute @workgroup_size(256)
+fn cache_momentum_flux(@builtin(global_invocation_id) g:vec3<u32>){
+    let i=flat(g);let dims=p.dims.xyz+vec3<u32>(1);
+    if i>=dims.x*dims.y*dims.z {return;}
+    let q=face_point(i);let axis=p.choice.z;
+    var below=q;below[axis]-=1;
+    let base=mass_flux(cached_face(q).xzw);
+    var flux=vec4<f32>(0.);
+    for(var component=0u;component<3u;component++){
+        if !open_face(q,component)&&!open_face(below,component){continue;}
+        var left=q;left[component]-=1;
+        let mass=0.5*(base+mass_flux(cached_face(left).xzw));
+        flux[component]=mass*momentum_trace(q,component,axis,mass);
+    }
+    transported[i]=flux;
+}
+@compute @workgroup_size(256)
+fn apply_momentum_flux(@builtin(global_invocation_id) g:vec3<u32>){
+    let i=flat(g);let dims=p.dims.xyz+vec3<u32>(1);
+    if i>=dims.x*dims.y*dims.z {return;}
+    let q=face_point(i);let axis=p.choice.z;
+    var upper=q;upper[axis]+=1;
+    let source_q=compression_density(q)*(cached_face(upper).z-cached_face(q).z);
+    let old=transported[i];var out=vec4<f32>(0.);
+    for(var component=0u;component<3u;component++){
+        if !open_face(q,component){continue;}
+        var left=q;left[component]-=1;var left_upper=left;left_upper[axis]+=1;
+        let old_density=0.5*(rho(q,false)+rho(left,false));
+        let new_density=0.5*(rho(q,true)+rho(left,true));
+        let source_left=compression_density(left)*(cached_face(left_upper).z-cached_face(left).z);
+        let source=0.5*(source_q+source_left)*velocity[i][component];
+        let inflow=carried[i][component];
+        let outflow=carried[face_index(upper)][component];
+        out[component]=(old_density*old[component]+inflow-outflow+source)/new_density;
+    }
+    transported[i]=out;
+}

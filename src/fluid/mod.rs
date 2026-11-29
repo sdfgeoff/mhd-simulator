@@ -9,6 +9,7 @@ use crate::{
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 mod connectivity;
+mod rollback;
 use connectivity::anchors;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -181,6 +182,7 @@ pub struct FluidState {
     result: wgpu::Buffer,
     previous: wgpu::Buffer,
     checkpoint: wgpu::Buffer,
+    compact_rollback: Option<rollback::CompactRollback>,
     _force: wgpu::Buffer,
     shared_force: bool,
     bind: wgpu::BindGroup,
@@ -300,6 +302,8 @@ impl FluidState {
             64
         };
         let compact_force = config.use_em_force && force_bytes == n * 16;
+        let compact_rollback = std::env::var_os("MHD_COMPACT_FLUID_ROLLBACK").is_some();
+        let checkpoint_bytes = checkpoint_bytes(n, nf, &config, compact_rollback);
         let sizes = [
             n * 4,
             nf * 16,
@@ -309,7 +313,7 @@ impl FluidState {
             80,
             n * 64,
             nf * 16,
-            (n * 64).max(nf * 16),
+            checkpoint_bytes,
             if config.use_em_force {
                 if shared_force { 0 } else { force_bytes }
             } else {
@@ -508,7 +512,9 @@ impl FluidState {
         }
         let result = buffer("Fluid display fields", n * 64);
         let previous = buffer("Velocity checkpoint", nf * 16);
-        let checkpoint = buffer("Fluid field / advector checkpoint", (n * 64).max(nf * 16));
+        let checkpoint = buffer("Fluid field / advector checkpoint", checkpoint_bytes);
+        let compact_rollback = compact_rollback
+            .then(|| rollback::CompactRollback::new(&context, &result, &checkpoint));
         if config.surface.enabled {
             let packets: Vec<_> = bytemuck::cast_slice::<u8, u32>(&ids)
                 .iter()
@@ -580,6 +586,8 @@ impl FluidState {
             "search",
             "correct",
             "fields",
+            "preview_fields",
+            "commit_fields",
             "diagnostics",
             "energy_collect",
             "energy_reduce",
@@ -703,6 +711,7 @@ impl FluidState {
             result,
             previous,
             checkpoint,
+            compact_rollback,
             _force: force,
             shared_force,
             bind,
@@ -1387,6 +1396,14 @@ impl FluidState {
                 .context
                 .device
                 .create_command_encoder(&Default::default());
+            if let Some(rollback) = &mut self.compact_rollback {
+                self.bytes += rollback.save_stages(
+                    &self.context,
+                    &mut encoder,
+                    &self.result,
+                    self.params.dims[3],
+                )?;
+            }
             self.stabilized.as_ref().unwrap().encode(
                 &self.context,
                 &mut encoder,
@@ -1468,7 +1485,11 @@ impl FluidState {
             .device
             .create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.velocity, 0, &self.previous, 0, self.velocity.size());
-        encoder.copy_buffer_to_buffer(&self.result, 0, &self.checkpoint, 0, self.result.size());
+        if let Some(rollback) = &mut self.compact_rollback {
+            rollback.save_pressure(&self.context, &mut encoder, self.params.dims[3]);
+        } else {
+            encoder.copy_buffer_to_buffer(&self.result, 0, &self.checkpoint, 0, self.result.size());
+        }
         self.context.queue.submit(Some(encoder.finish()));
         let mut run = || -> Result<(u32, f32), String> {
             let faces = groups(self.params.faces[3]);
@@ -1501,8 +1522,13 @@ impl FluidState {
             projected
         };
         let result = run().and_then(|(iterations, residual)| {
+            let stage = if self.compact_rollback.is_some() {
+                "preview_fields"
+            } else {
+                "fields"
+            };
             self.dispatch(&[
-                ("fields", groups(self.params.dims[3])),
+                (stage, groups(self.params.dims[3])),
                 ("diagnostics", [1, 1, 1]),
             ]);
             self.read_diagnostics(iterations, residual, 0.)
@@ -1519,10 +1545,23 @@ impl FluidState {
                 0,
                 self.velocity.size(),
             );
-            encoder.copy_buffer_to_buffer(&self.checkpoint, 0, &self.result, 0, self.result.size());
+            if let Some(rollback) = &self.compact_rollback {
+                rollback.restore(&self.context, &mut encoder, self.params.dims[3]);
+            } else {
+                encoder.copy_buffer_to_buffer(
+                    &self.checkpoint,
+                    0,
+                    &self.result,
+                    0,
+                    self.result.size(),
+                );
+            }
             self.context.queue.submit(Some(encoder.finish()));
             self.diagnostics = old_diagnostics;
             return Err(error);
+        }
+        if self.compact_rollback.is_some() {
+            self.dispatch(&[("commit_fields", groups(self.params.dims[3]))]);
         }
         self.diagnostics.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
         self.time_s += self.config.dt_s;
@@ -1636,6 +1675,18 @@ fn probe_cell(
         index * 64,
         64,
     )?)))
+}
+pub(crate) fn checkpoint_bytes(n: u64, nf: u64, config: &FluidConfig, compact: bool) -> u64 {
+    if compact {
+        nf * 16
+            + if config.surface.enabled && config.advection {
+                n * 16
+            } else {
+                0
+            }
+    } else {
+        (n * 64).max(nf * 16)
+    }
 }
 fn groups(n: u32) -> [u32; 3] {
     crate::gpu::volume_groups(n)

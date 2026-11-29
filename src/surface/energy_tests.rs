@@ -302,7 +302,7 @@ fn patch_area_readback_restores_accepted_surface_storage() {
             &s.fields[0],
             &s.fields[1],
             &s.normals,
-            &s.checkpoint,
+            s.checkpoint.as_ref().unwrap(),
             &s.stats,
             &s.uniform,
         ]
