@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 mod connectivity;
 mod rollback;
+mod transport_history;
 use connectivity::anchors;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -183,6 +184,7 @@ pub struct FluidState {
     previous: wgpu::Buffer,
     checkpoint: wgpu::Buffer,
     compact_rollback: Option<rollback::CompactRollback>,
+    transport_history: Option<transport_history::TransportHistory>,
     _force: wgpu::Buffer,
     shared_force: bool,
     bind: wgpu::BindGroup,
@@ -304,7 +306,9 @@ impl FluidState {
         let compact_force = config.use_em_force && force_bytes == n * 16;
         let compact_rollback = std::env::var_os("MHD_COMPACT_FLUID_ROLLBACK").is_some();
         let checkpoint_bytes = checkpoint_bytes(n, nf, &config, compact_rollback);
+        let history_bytes = transport_history_bytes(n, &config);
         let sizes = [
+            history_bytes,
             n * 4,
             nf * 16,
             nf * 16,
@@ -513,6 +517,10 @@ impl FluidState {
         let result = buffer("Fluid display fields", n * 64);
         let previous = buffer("Velocity checkpoint", nf * 16);
         let checkpoint = buffer("Fluid field / advector checkpoint", checkpoint_bytes);
+        let transport_history = (history_bytes > 0).then(|| {
+            let history = buffer("Previous transport pressure increment", history_bytes);
+            transport_history::TransportHistory::new(&context, &work, &history)
+        });
         let compact_rollback = compact_rollback
             .then(|| rollback::CompactRollback::new(&context, &result, &checkpoint));
         if config.surface.enabled {
@@ -712,6 +720,7 @@ impl FluidState {
             previous,
             checkpoint,
             compact_rollback,
+            transport_history,
             _force: force,
             shared_force,
             bind,
@@ -955,6 +964,9 @@ impl FluidState {
         }
         let changed = flags & 1 != 0;
         if changed {
+            if let Some(history) = &mut self.transport_history {
+                history.ready = false;
+            }
             let data = read_bytes(
                 &self.context,
                 &self._mask,
@@ -1201,10 +1213,31 @@ impl FluidState {
             ("pressure_coefficients", groups(self.params.faces[3])),
             ("pressure_guess", cells),
         ]);
-        preparation.extend(self.pressure_refresh_stages());
-        self.dispatch(&preparation);
+        let transport = !warm_start && self.momentum_projection_pending;
+        let guess = self
+            .transport_history
+            .as_ref()
+            .filter(|h| transport && h.ready);
+        if let Some(history) = guess {
+            self.dispatch(&preparation);
+            history.transfer(&self.context, self.params.dims[3], false);
+            self.dispatch(&self.pressure_refresh_stages());
+        } else {
+            preparation.extend(self.pressure_refresh_stages());
+            self.dispatch(&preparation);
+        }
         let mut iterations = 0;
-        let mut residual = self.convergence()?;
+        let mut residual = self.convergence();
+        // A zero pressure increment has physical relative residual one (zero for
+        // a zero source). Return to the original starting point if the last
+        // transport correction is stale after a change in the flow.
+        if guess.is_some() && residual.as_ref().map_or(true, |r| r.relative > 1.) {
+            let mut cold = vec![("pressure_guess", cells)];
+            cold.extend(self.pressure_refresh_stages());
+            self.dispatch(&cold);
+            residual = self.convergence();
+        }
+        let mut residual = residual?;
         // A small but difficult, high-contrast or elongated domain can need
         // more acceleration than a larger easy one. Keep an allocated hierarchy
         // and also try it after a preceding projection needed many iterations.
@@ -1290,6 +1323,10 @@ impl FluidState {
                 self.config.relative_tolerance,
                 self.config.absolute_divergence_tolerance
             ));
+        }
+        if transport && let Some(history) = &mut self.transport_history {
+            history.transfer(&self.context, self.params.dims[3], true);
+            history.ready = true;
         }
         let completion = [
             ("correct", groups(self.params.faces[3])),
@@ -1676,6 +1713,17 @@ fn probe_cell(
         64,
     )?)))
 }
+pub(crate) fn transport_history_bytes(n: u64, config: &FluidConfig) -> u64 {
+    if config.advection
+        && config.surface.enabled
+        && std::env::var_os("MHD_TRANSPORT_PRESSURE_HISTORY").is_some()
+    {
+        n * 4
+    } else {
+        0
+    }
+}
+
 pub(crate) fn checkpoint_bytes(n: u64, nf: u64, config: &FluidConfig, compact: bool) -> u64 {
     if compact {
         nf * 16

@@ -44,6 +44,8 @@ pub struct Conduction {
     has_material_groups: bool,
     dispatch_row_width: u32,
     compact: bool,
+    recycle_motion: bool,
+    history_ready: bool,
     predictor_enabled: bool,
     pub predictor_iterations: u32,
     phase_updates: Vec<u8>,
@@ -194,6 +196,7 @@ impl Conduction {
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
+        let recycle_motion = compact && std::env::var_os("MHD_RECYCLE_MOTION").is_some();
         let predictor_enabled =
             compact && n >= 256 && std::env::var_os("MHD_CHARGE_PREDICTOR").is_some();
         let properties = context
@@ -265,7 +268,7 @@ impl Conduction {
                                 wgpu::BufferBindingType::Uniform
                             } else {
                                 wgpu::BufferBindingType::Storage {
-                                    read_only: binding == 5 || binding == 7,
+                                    read_only: (binding == 5 && !recycle_motion) || binding == 7,
                                 }
                             },
                             has_dynamic_offset: false,
@@ -305,7 +308,7 @@ impl Conduction {
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("DC finite volumes"),
                 source: wgpu::ShaderSource::Wgsl(
-                    shader_source(compact)
+                    shader_source(compact, recycle_motion)
                         .replace(
                             "const DISPATCH_ROW_WIDTH:u32=65535u;",
                             &format!("const DISPATCH_ROW_WIDTH:u32={dispatch_row_width}u;"),
@@ -343,6 +346,7 @@ impl Conduction {
             "terminal_flux_reduce",
             "collect_ports",
             "collect_fields",
+            "audit_electrical_work",
             "fields_reduce",
         ]
         .into_iter()
@@ -350,6 +354,18 @@ impl Conduction {
             ["pack_residual", "apply_guess", "restore_guess"]
                 .into_iter()
                 .filter(|_| predictor_enabled),
+        )
+        .chain(
+            [
+                "motion_history_fit",
+                "motion_history_reduce",
+                "motion_history_begin",
+                "motion_history_apply",
+                "motion_history_restore",
+                "save_motion_history",
+            ]
+            .into_iter()
+            .filter(|_| recycle_motion),
         ) {
             pipes.insert(
                 name,
@@ -434,6 +450,8 @@ impl Conduction {
             has_material_groups: groups.is_some(),
             dispatch_row_width,
             compact,
+            recycle_motion,
+            history_ready: false,
             predictor_enabled,
             predictor_iterations: 0,
 
@@ -522,9 +540,32 @@ impl Conduction {
             ("initialize", groups),
             ("initial_reduce", 1),
         ]);
+        let motion = self.recycle_motion && self.params.control[0] == 1;
+        let extrapolate = motion && self.history_ready && self.params.control[2] != 0;
+        if extrapolate {
+            preparation.extend([
+                ("motion_history_fit", groups),
+                ("motion_history_reduce", 1),
+                ("motion_history_apply", groups),
+                ("true_residual", groups),
+                ("initial_reduce", 1),
+            ]);
+        } else if motion {
+            preparation.push(("motion_history_begin", groups));
+        }
         self.dispatch(&preparation);
         self.iterations = 0;
-        let initial_scalars = self.scalar_values()?;
+        let mut initial_scalars = self.scalar_values()?;
+        if extrapolate
+            && (!initial_scalars[0][1].is_finite() || initial_scalars[0][1] > initial_scalars[1][3])
+        {
+            self.dispatch(&[
+                ("motion_history_restore", groups),
+                ("true_residual", groups),
+                ("initial_reduce", 1),
+            ]);
+            initial_scalars = self.scalar_values()?;
+        }
         if collect_changes {
             let count = read_bytes(&self.context, &self.result, 0, 4)?;
             let count = u32::from_ne_bytes(count.try_into().unwrap());
@@ -866,17 +907,27 @@ impl Conduction {
         self.params.control[0] = 1;
         self.params.physical[1] = 0.;
         self.write_params();
-        self.solve_prepared(!optimized, optimized)?;
+        if let Err(error) = self.solve_prepared(!optimized, optimized) {
+            self.history_ready = false;
+            return Err(error);
+        }
         self.motional_boundary_current_imbalance_a = self.boundary_current_imbalance_a;
         let motion = if optimized {
             self.port_currents(0.)?
         } else {
             self.fields(0.)?
         };
-        self.dispatch(&[("save_motion", self.params.dims[3].div_ceil(256))]);
+        let save = if self.recycle_motion {
+            "save_motion_history"
+        } else {
+            "save_motion"
+        };
+        self.dispatch(&[(save, self.params.dims[3].div_ceil(256))]);
+        self.history_ready = false;
         self.basis_wall_ms[1] = motion_start.elapsed().as_secs_f64() * 1000.;
         let voltage = (current_a - motion[0]) / unit[0];
         let result = self.fields(voltage)?;
+        self.history_ready = self.recycle_motion;
         self.iterations += unit_iterations;
         self.relative_residual = self.relative_residual.max(unit_residual);
         self.boundary_current_defect = self.boundary_current_defect.max(unit_boundary_defect);
@@ -902,6 +953,25 @@ impl Conduction {
         ]);
         Ok(self.scalar_values()?[2])
     }
+    /// Independent work sums using the accepted two-basis potential and the
+    /// same lagged velocity seen by the charge solve. Call before fluid.step.
+    /// Returns -sum(phi div I), its absolute-term sum, electrical face work,
+    /// and power at the actual terminals, all in watts.
+    pub fn audit_electrical_work(&self) -> Result<[f64; 4], String> {
+        if self.params.control[0] != 1 {
+            return Err("Electrical work audit requires a current-controlled solution".into());
+        }
+        let groups = self.params.dims[3].div_ceil(256);
+        self.dispatch(&[("audit_electrical_work", groups)]);
+        let bytes = read_bytes(&self.context, &self.buffers[3], 0, u64::from(groups) * 16)?;
+        let mut total = [0.; 4];
+        for row in bytemuck::cast_slice::<u8, [f32; 4]>(&bytes) {
+            for (sum, &part) in total.iter_mut().zip(row) {
+                *sum += f64::from(part);
+            }
+        }
+        Ok(total)
+    }
     /// Read the unscaled scalar solution for static research diagnostics.
     /// This does not modify PCG state or the exported current/force fields.
     pub fn read_scalar_solution(&self) -> Result<Vec<f32>, String> {
@@ -925,12 +995,16 @@ impl Conduction {
     }
 }
 
-fn shader_source(compact: bool) -> String {
+fn shader_source(compact: bool, recycle_motion: bool) -> String {
     let s = include_str!("solver.wgsl").to_owned();
     if !compact {
         return s;
     }
-    let s = s + include_str!("guess.wgsl");
+    let mut s = s + include_str!("guess.wgsl");
+    if recycle_motion {
+        s = s.replace("var<storage,read> bias:", "var<storage,read_write> bias:");
+        s.push_str(include_str!("recycle.wgsl"));
+    }
     s.replace("bias:array<Field>", "bias:array<vec4<f32>>")
         .replace("output:array<Field>", "output:array<vec4<f32>>")
         .replace("bias[i].b", "bias[i]")
@@ -1112,6 +1186,13 @@ mod optimization_tests {
             let resistance = (30. / alpha + 1.) / (32. * h * sigma * 1e6);
             assert!((voltage / (amperes * resistance) - 1.).abs() < 2e-4);
             assert!((stats[2] / (amperes * amperes * resistance) - 1.).abs() < 2e-4);
+            let [defect, absolute, faces, terminal] = solver.audit_electrical_work().unwrap();
+            let source = f64::from(voltage * 0.5 * (stats[0] - stats[1]));
+            let roundoff = 5e-6 * source.abs();
+            assert!((terminal - source).abs() < roundoff);
+            assert!((terminal - faces - defect).abs() < roundoff);
+            assert!((faces - f64::from(stats[2])).abs() < roundoff);
+            assert!(defect.abs() <= absolute + roundoff);
             assert!(solver.unit_boundary_current_defect <= 1e-5);
             total_iterations += solver.predictor_iterations;
         }
@@ -1119,6 +1200,93 @@ mod optimization_tests {
             total_iterations > 0,
             "fixture must exercise the external solve"
         );
+    }
+
+    /// A spatially varying axial motional emf in a bar has an exact current,
+    /// potential drop and Joule power for each state, including open circuit.
+    #[test]
+    #[ignore = "run with MHD_RECYCLE_MOTION=1"]
+    fn recycled_motional_guess_matches_current_controlled_bar() {
+        let ctx = GpuContext::headless().unwrap();
+        let dims = [32, 8, 4];
+        let n = dims.iter().product::<u32>() as usize;
+        let h = 1e-4_f32;
+        let sigma = 2.2_f32;
+        let induction = 0.4_f32;
+        let cells: Vec<_> = (0..n)
+            .map(|i| {
+                [
+                    sigma,
+                    match i % 32 {
+                        0 => 0.5,
+                        31 => -0.5,
+                        _ => 3.,
+                    },
+                ]
+            })
+            .collect();
+        let bias = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Uniform transverse magnetic field"),
+                usage: wgpu::BufferUsages::STORAGE,
+                contents: bytemuck::cast_slice(&vec![
+                    CellField {
+                        b: [0., induction, 0., 0.],
+                        ..Default::default()
+                    };
+                    n
+                ]),
+            });
+        let flow = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Motional bar states"),
+            size: n as u64 * 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut solver =
+            Conduction::new_compact_with_groups(ctx.clone(), dims, h, &cells, &bias, None).unwrap();
+        assert!(solver.recycle_motion);
+        solver.attach_flow(&flow).unwrap();
+        solver.set_relative_tolerance(1e-6).unwrap();
+        solver
+            .set_motional_boundary_absolute_tolerance_a(1e-6)
+            .unwrap();
+        let area = 32. * h * h;
+        for (alpha, speed, current) in [
+            (1., 0.2, 12.),
+            (0.9, 0.35, 0.),
+            (0.8, 0.5, -3.),
+            (0.95, -0.2, 12.),
+        ] {
+            let packet: Vec<_> = (0..n)
+                .map(|i| {
+                    let x = (i % 32) as f32 / 31.;
+                    CellField {
+                        b: [0., 0., speed * (std::f32::consts::PI * x).sin(), 0.],
+                        applied: [0., 0., alpha, 0.],
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            ctx.queue
+                .write_buffer(&flow, 0, bytemuck::cast_slice(&packet));
+            let emf: f32 = (0..31)
+                .map(|i| -0.5 * induction * h * (packet[i].b[2] + packet[i + 1].b[2]))
+                .sum();
+            let resistance = (30. / alpha + 1.) * h / (area * sigma * 1e6);
+            let (voltage, stats) = solver.solve_current(current).unwrap();
+            let exact = current * resistance - emf;
+            assert!(
+                (voltage - exact).abs() < 2e-4 * exact.abs() + 2e-9,
+                "{voltage} vs {exact}"
+            );
+            assert!((stats[0] - current).abs() < 2e-5 * current.abs() + 2e-6);
+            assert!((stats[1] + current).abs() < 2e-5 * current.abs() + 2e-6);
+            let watts = current * current * resistance;
+            assert!((stats[2] - watts).abs() < 2e-4 * watts + 1e-9);
+            assert!(solver.relative_residual <= 1e-6 && solver.history_ready);
+        }
     }
 
     #[test]
@@ -1195,6 +1363,11 @@ mod optimization_tests {
             (3, true),
         )
         .unwrap();
+        // This fixture checks exact storage and submission equivalence for the
+        // same CG sequence. The independent bar fixtures exercise alternative
+        // initial guesses against analytic voltages and power.
+        compact.recycle_motion = false;
+        compact.predictor_enabled = false;
         assert_eq!(compact.buffers[5].size(), n as u64 * 16);
         assert_eq!(compact.result.size(), n as u64 * 16);
         for solver in [&mut reference, &mut optimized, &mut compact] {

@@ -168,3 +168,32 @@ fn collect_ports(@builtin(global_invocation_id) g:vec3<u32>,@builtin(local_invoc
   for(var a=0u;a<3u;a++){for(var sign=-1;sign<=1;sign+=2){var n=q;n[a]+=sign;if valid(n){let k=index(n);let sigma=coefficient(i,k)*1e6;let diff=potential_difference(i,k);let electric=diff/h+0.5*(emf(i)[a]+emf(k)[a])*f32(sign);let outward=sigma*electric;if flag(i)==0.5{stats.x+=outward*h*h;}if flag(i)== -0.5{stats.y+=outward*h*h;}}}}
  }reduce(stats,l,flat_group(group));
 }
+
+// Finite-volume summation by parts: terminal power minus electrical face
+// work equals minus the interior sum of potential times outward current.
+@compute @workgroup_size(256)
+fn audit_electrical_work(@builtin(global_invocation_id) g:vec3<u32>,
+                         @builtin(local_invocation_index) lane:u32,
+                         @builtin(workgroup_id) group:vec3<u32>) {
+    let i=flat_id(g); var sums=vec4<f32>(0.);
+    if i<cfg.dims.w && cells[i].x>0. {
+        let pos=xyz(i); let h=cfg.physical.x; var outward_sum=0.;
+        for(var a=0u;a<3u;a++){for(var side=-1;side<=1;side+=2){
+            var pos_j=pos; pos_j[a]+=side;
+            if valid(pos_j) {
+                let j=index(pos_j); let drop=potential_difference(i,j);
+                let electric=drop/h+.5*(emf(i)[a]+emf(j)[a])*f32(side);
+                let current=coefficient(i,j)*1e6*electric*(h*h);
+                outward_sum+=current;
+                if side>0 {sums.z+=drop*current;}
+            }
+        }}
+        let voltage=cfg.physical.y;
+        let potential=(work[i].x+unit_potential[i].w)
+                    +voltage*(unit_potential[i].x+unit_potential[i].z);
+        let weighted=potential*outward_sum;
+        if unknown(i) {sums.x=-weighted;sums.y=abs(weighted);}
+        else {sums.w=weighted;}
+    }
+    reduce(sums,lane,flat_group(group));
+}

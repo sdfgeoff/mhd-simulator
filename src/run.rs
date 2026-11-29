@@ -272,6 +272,7 @@ impl RunState {
             );
             working += n * 84
                 + checkpoint_bytes
+                + crate::fluid::transport_history_bytes(n, &fluid_config)
                 + nf * 48
                 + nf.max(n).div_ceil(256) * 48
                 + 80

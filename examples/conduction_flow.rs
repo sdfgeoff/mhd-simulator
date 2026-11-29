@@ -255,6 +255,9 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
     let mut fluid_energy_csv = String::from(
         "step,time_s,kinetic_J,surface_energy_estimate_J,fluid_EM_work_J,body_work_J,fluid_external_work_J,capillary_work_J,area_work_mismatch_J,discrete_fluid_loss_J,electrical_source_work_J,electrical_joule_J,lagged_electrical_mechanical_J\n",
     );
+    let mut work_audit = std::env::var_os("MHD_AUDIT_ELECTRICAL_WORK").map(|_| {
+        String::from("step,time_s,weighted_charge_defect_W,absolute_weighted_defect_W,face_work_W,terminal_work_W,joule_W,motional_work_W\n")
+    });
     let mut performance = String::from(
         "step,time_s,accepted,stage,cpu_wall_ms,gpu_pass_ms,recorded_passes,total_passes\n",
     );
@@ -308,6 +311,18 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
         let charge_ms = charge_start.elapsed().as_secs_f64() * 1000.;
         if step == 1 {
             eprintln!("First timestep: charge accepted in {charge_ms:.1} ms; starting fluid step");
+        }
+        if let Some(audit) = &mut work_audit {
+            match current.audit_electrical_work() {
+                Ok([defect, absolute, faces, terminals]) => audit.push_str(&format!(
+                    "{step},{t},{defect},{absolute},{faces},{terminals},{},{}\n",
+                    s[2], s[3]
+                )),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
         }
         let fluid_start = std::time::Instant::now();
         if let Err(e) = run.step(&p.model, &volume) {
@@ -406,6 +421,9 @@ pub(crate) fn main() -> Result<(), Box<dyn Error>> {
     std::fs::write(out.join("current-diagnostics.csv"), &csv)?;
     std::fs::write(out.join("iteration-costs.csv"), &costs)?;
     std::fs::write(out.join("fluid-energy-diagnostics.csv"), fluid_energy_csv)?;
+    if let Some(audit) = work_audit {
+        std::fs::write(out.join("electrical-work-audit.csv"), audit)?;
+    }
     for report in gpu.context.profiler.take_completed(true) {
         performance.push_str(&report.csv_rows());
     }
